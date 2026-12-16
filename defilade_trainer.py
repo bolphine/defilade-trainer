@@ -1375,6 +1375,7 @@ def run_gui(core):
     import tkinter as tk
     from defilade_ui import TrainerWindow
 
+    sys.setswitchinterval(0.001)          # the window gets its turn quickly while the core is reading
     root = tk.Tk()
     window = TrainerWindow(root, core)
     root.protocol("WM_DELETE_WINDOW", window.close)

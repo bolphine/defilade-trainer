@@ -1,6 +1,7 @@
 """The live battlefield map of the command center."""
 import math
 import tkinter as tk
+import zlib
 
 import defilade_intel as intel
 from defilade_ui import (BACKGROUND, BOLD, DIM, EDGE, FIELD, GREEN, MONO, MUTED, ORANGE, TEXT, UI, Surface)
@@ -15,6 +16,7 @@ OUTSIDE, GRID = (16, 21, 30), (40, 49, 64)
 TUNNEL = (104, 84, 150)
 PARK, ROAD, BLOCK, TALL, HOUSE, TRENCH = ((28, 49, 45), (62, 73, 92), (44, 55, 74), (57, 70, 93),
                                           (108, 124, 152), (150, 106, 62))
+TILE = 256                                                 # pixels along the side of a ground tile
 LAYERS = (("own", "You"), ("foe", "Enemy"), ("names", "Names"), ("orders", "Orders"),
           ("cover", "Cover"), ("trench", "Trenches"), ("heat", "AI heat"), ("view", "Camera"), ("graves", "Losses"), ("plans", "Plans"))
 
@@ -33,17 +35,19 @@ class MapView(Surface):
         self.size, self.desk, self.core = size, desk, desk.core
         self.layers = {k: k not in ("names", "heat", "plans") for k, _ in LAYERS}
         self.scale, self.cx, self.cz = size / 1480.0, 0.0, 0.0    # pixels per metre, centre
-        self.ground = self.photo = None
-        self.key = None
+        self.ground = None                       # the terrain being shown
+        self.key = self.stamps = self.shapes = self.painter = None
+        self.seen_works, self.works_stamp = False, 0
+        self.store, self.placed, self.ahead = {}, {}, []      # painted tiles, those on screen, those wanted
+        self.ox = self.oy = 0                    # map pixel at the top left corner
         self.hits = []
         self.press = self.pan = self.mouse = None
         self.pending = False
-        self.image = self.create_image(0, 0, anchor="nw")
         self.empty = self.label(size / 2, size / 2, "", 16, DIM, BOLD, "center", tags="over")
         for seq, fn in (("<Motion>", self._motion), ("<Leave>", self._leave),
                         ("<ButtonPress-1>", self._down), ("<B1-Motion>", self._drag),
                         ("<ButtonRelease-1>", self._up), ("<Double-Button-1>", self._double),
-                        ("<MouseWheel>", self._wheel), ("<Escape>", lambda e: desk.disarm())):
+                        ("<Escape>", lambda e: desk.disarm())):
             self.bind(seq, fn)
         for b in (2, 3):
             self.bind(f"<ButtonPress-{b}>", self._pan_start)
@@ -52,14 +56,14 @@ class MapView(Surface):
 
     # ---- coordinates
     def to_screen(self, x, z):
-        return self.size / 2 + (x - self.cx) * self.scale, self.size / 2 + (z - self.cz) * self.scale
+        return x * self.scale - self.ox, z * self.scale - self.oy
 
     def to_world(self, sx, sy):
         return self.cx + (sx - self.size / 2) / self.scale, self.cz + (sy - self.size / 2) / self.scale
 
     def fit(self):
         half = self.core.terrain.half if self.core.terrain else 726.0
-        self.scale, self.cx, self.cz = self.size / (2 * half + 24), 0.0, 0.0
+        self.scale, self.cx, self.cz = round(self.size / (2 * half + 24), 6), 0.0, 0.0
         self.refresh(True)
 
     def look(self, x, z, scale=None):
@@ -75,86 +79,165 @@ class MapView(Surface):
         self.coords(self.empty, size / 2, size / 2)
         self.refresh(True)
 
-    # ---- the still picture
-    def _paint_ground(self):
-        """Terrain, roads and buildings of the visible part as one image."""
+    # ---- the ground: square tiles, painted once and then only moved about
+    def _pixels(self):
+        """Everything that is a rectangle, in whole pixels at this scale, in painting order."""
         import numpy as np
-        t, n, s = self.core.terrain, self.size, self.scale
-        img = np.empty((n, n, 3), np.uint8)
-        img[:] = OUTSIDE
+        t, s, shapes = self.core.terrain, self.scale, []
 
-        def rect(x, z, w, h, colour, least=1):
-            x0, y0 = self.to_screen(x, z)
-            x1, y1 = x0 + max(w * s, least), y0 + max(h * s, least)
-            a, b, c, d = max(0, round(x0)), min(n, round(x1)), max(0, round(y0)), min(n, round(y1))
-            if a < b and c < d:
-                img[c:d, a:b] = colour
+        def add(rows, colour, least=1):
+            r = np.asarray(rows, float).reshape(-1, 4) * s
+            if len(r):
+                r[:, 2:] = r[:, :2] + np.maximum(r[:, 2:], least)
+                shapes.append((np.rint(r).astype(int), colour))
 
-        rect(-t.half, -t.half, 2 * t.half, 2 * t.half, GROUND.get(t.style, GROUND[1]))
-        for k in range(-7, 8):                       # 100 m grid
-            if abs(k * 100) < t.half:
-                rect(k * 100, -t.half, 0, 2 * t.half, GRID)
-                rect(-t.half, k * 100, 2 * t.half, 0, GRID)
-        for x, z, w, h in t.parks:
-            rect(x, z, w, h, PARK)
-        if len(t.roads):
-            self._roads(img, t.roads)
-        if self.layers["cover"]:
-            for x, z, w, h, tall in t.boxes:
-                rect(x, z, w, h, TALL if tall else BLOCK, 0)
-        for x, z, w, h in t.buildings:
-            rect(x, z, w, h, HOUSE, 2)
+        h, lines = t.half, [k * 100 for k in range(-int(t.half // 100), int(t.half // 100) + 1)]
+        add([(-h, -h, 2 * h, 2 * h)], GROUND.get(t.style, GROUND[1]))
+        add([(k, -h, 0, 2 * h) for k in lines] + [(-h, k, 2 * h, 0) for k in lines], GRID)
+        add(list(t.parks), PARK)
+        before_roads = len(shapes)
+        if self.layers["cover"] and len(t.boxes):
+            boxes = np.asarray(t.boxes, float).reshape(-1, 5)
+            tall = boxes[:, 4] != 0
+            add(boxes[~tall, :4], BLOCK, 0)
+            add(boxes[tall, :4], TALL, 0)
+        add(list(t.buildings), HOUSE, 2)
         works = self.core.works
-        if self.layers["trench"] and works:
-            for x, z in works.tunnels:
-                rect(x - works.cell / 2, z - works.cell / 2, works.cell, works.cell, TUNNEL, 2)
-            if works.trenches is not None:
-                self._overlay(img, works.trenches, t.half, np.array(TRENCH), 1.0)
-        heat = self.core.heat
-        if self.layers["heat"] and heat is not None and heat.max() > 0:
-            self._overlay(img, heat / heat.max(), t.half, np.array((224, 98, 107)), 0.65)
-        data = b"P6 %d %d 255\n" % (n, n) + img.tobytes()
-        self.photo = tk.PhotoImage(master=self, data=data, format="ppm")
-        self.itemconfigure(self.image, image=self.photo)
+        if self.layers["trench"] and works and works.tunnels:
+            c = works.cell
+            add([(x - c / 2, z - c / 2, c, c) for x, z in works.tunnels], TUNNEL, 2)
+        return shapes, before_roads
 
-    def _roads(self, img, segs):
+    def _tile(self, ix, iz):
+        """One painted tile, from the store if it has been painted before."""
         import numpy as np
-        a = np.stack([self.size / 2 + (segs[:, 0] - self.cx) * self.scale,
-                      self.size / 2 + (segs[:, 1] - self.cz) * self.scale], 1)
-        b = np.stack([self.size / 2 + (segs[:, 2] - self.cx) * self.scale,
-                      self.size / 2 + (segs[:, 3] - self.cz) * self.scale], 1)
-        near = ((np.maximum(a, b) > -40) & (np.minimum(a, b) < self.size + 40)).all(1)
+        photo = self.store.pop((self.key, ix, iz), None)
+        if photo is None:
+            img = np.empty((TILE, TILE, 3), np.uint8)
+            img[:] = OUTSIDE
+            left, top = ix * TILE, iz * TILE
+            shapes, before_roads = self.shapes
+            for n, (rects, colour) in enumerate(shapes):
+                if n == before_roads and len(self.core.terrain.roads):
+                    self._roads(img, self.core.terrain.roads, left, top)
+                r = rects - (left, top, left, top)
+                r = r[(r[:, 0] < TILE) & (r[:, 1] < TILE) & (r[:, 2] > 0) & (r[:, 3] > 0)]
+                for x0, y0, x1, y1 in np.maximum(r, 0).tolist():
+                    img[y0:y1, x0:x1] = colour
+            works, heat, half = self.core.works, self.core.heat, self.core.terrain.half
+            if self.layers["trench"] and works and works.trenches is not None:
+                self._overlay(img, works.trenches, half, np.array(TRENCH), 1.0, left, top)
+            if self.layers["heat"] and heat is not None and heat.max() > 0:
+                self._overlay(img, heat / heat.max(), half, np.array((224, 98, 107)), 0.65, left, top)
+            photo = tk.PhotoImage(master=self, data=b"P6 %d %d 255\n" % (TILE, TILE) + img.tobytes(), format="ppm")
+        self.store[self.key, ix, iz] = photo             # newest last; the oldest are dropped first
+        while len(self.store) > 360:
+            del self.store[next(iter(self.store))]
+        return photo
+
+    def _roads(self, img, segs, left, top):
+        import numpy as np
+        a, b = segs[:, :2] * self.scale - (left, top), segs[:, 2:4] * self.scale - (left, top)
+        near = ((np.maximum(a, b) > -40) & (np.minimum(a, b) < TILE + 40)).all(1)
         a, b = a[near], b[near]
         if not len(a):
             return
         width = max(2, int(5 * self.scale))
+        if width > 5:                                    # wide roads: every pixel near the middle line
+            reach = width / 2
+            for (ax, ay), (bx, by) in zip(a.tolist(), b.tolist()):
+                x0, x1 = max(0, int(min(ax, bx) - reach)), min(TILE, int(max(ax, bx) + reach) + 2)
+                y0, y1 = max(0, int(min(ay, by) - reach)), min(TILE, int(max(ay, by) + reach) + 2)
+                if x0 >= x1 or y0 >= y1:
+                    continue
+                px, py = np.arange(x0, x1) - ax, (np.arange(y0, y1) - ay)[:, None]
+                vx, vy = bx - ax, by - ay
+                along = np.clip((px * vx + py * vy) / max(vx * vx + vy * vy, 1e-9), 0.0, 1.0)
+                img[y0:y1, x0:x1][(px - along * vx) ** 2 + (py - along * vy) ** 2 <= reach * reach] = ROAD
+            return
         step = max(1.0, width / 3)
         count = np.maximum(1, np.ceil(np.hypot(*(b - a).T) / step)).astype(int) + 1
         which = np.repeat(np.arange(len(a)), count)
         along = (np.arange(len(which)) - np.repeat(np.cumsum(count) - count, count)) / (count[which] - 1)
         pts = np.rint(a[which] + (b - a)[which] * along[:, None]).astype(int)
-        pts = np.unique(pts, axis=0)
+        pts = pts[((pts > -width) & (pts < TILE + width)).all(1)]
         r = width / 2
         for dy in range(-(width // 2), width - width // 2):
             for dx in range(-(width // 2), width - width // 2):
                 if width > 3 and dx * dx + dy * dy > r * r:
                     continue
                 x, y = pts[:, 0] + dx, pts[:, 1] + dy
-                ok = (x >= 0) & (x < self.size) & (y >= 0) & (y < self.size)
+                ok = (x >= 0) & (x < TILE) & (y >= 0) & (y < TILE)
                 img[y[ok], x[ok]] = ROAD
 
-    def _overlay(self, img, grid, half, colour, strength):
-        """Blend a square world grid (0..1 or bool) over the picture."""
+    def _overlay(self, img, grid, half, colour, strength, left, top):
+        """Blend a square world grid (0..1 or bool) over a tile."""
         import numpy as np
-        n, cells = self.size, grid.shape[0]
-        at = lambda centre: np.floor((centre + (np.arange(n) - n / 2) / self.scale + half)
-                                     / (2 * half) * cells).astype(int)
-        xs, zs = at(self.cx), at(self.cz)
+        cells = grid.shape[0]
+        at = lambda first: np.floor(((np.arange(TILE) + first + 0.5) / self.scale + half)
+                                    / (2 * half) * cells).astype(int)
+        xs, zs = at(left), at(top)
         okx, okz = (xs >= 0) & (xs < cells), (zs >= 0) & (zs < cells)
-        alpha = grid[np.clip(zs, 0, cells - 1)[:, None], np.clip(xs, 0, cells - 1)[None, :]].astype(np.float32)
-        alpha = (alpha * okx[None, :] * okz[:, None] * strength)[..., None]
-        if alpha.any():
-            img[:] = (img * (1 - alpha) + colour * alpha).astype(np.uint8)
+        if not okx.any() or not okz.any() or not grid[zs[okz][0]:zs[okz][-1] + 1, xs[okx][0]:xs[okx][-1] + 1].any():
+            return                                       # nothing of it on this tile
+        alpha = grid[np.clip(zs, 0, cells - 1)[:, None], np.clip(xs, 0, cells - 1)[None, :]]
+        alpha = alpha * (okx[None, :] & okz[:, None])
+        where = alpha > 0
+        a = (alpha[where].astype(np.float32) * strength)[:, None]
+        img[where] = (img[where] * (1 - a) + colour * a).astype(np.uint8)
+
+    def _stamps(self):
+        """What the changing layers look like now. Held still during a drag, which stays smooth."""
+        if self.pan is None or self.stamps is None:
+            works, heat = self.core.works, self.core.heat
+            if works is not self.seen_works:
+                self.seen_works = works
+                dug = works.trenches if works else None
+                self.works_stamp = (0 if dug is None else zlib.crc32(dug.tobytes()),
+                                    tuple(works.tunnels) if works else ())
+            self.stamps = (self.works_stamp if self.layers["trench"] else 0, id(heat) if self.layers["heat"] else 0)
+        return self.stamps
+
+    def _place(self):
+        """Put the tiles where the view needs them. Returns how far the picture moved."""
+        s, size, half = self.scale, self.size, self.core.terrain.half
+        ox, oy = round(self.cx * s - size / 2), round(self.cz * s - size / 2)
+        dx, dy = self.ox - ox, self.oy - oy
+        self.ox, self.oy = ox, oy
+        key = (s, self.layers["cover"], self._stamps())
+        if key != self.key:
+            self.key, self.shapes = key, None
+            self.delete("ground")
+            self.placed = {}
+            self.shapes = self._pixels()
+        elif dx or dy:
+            self.move("ground", dx, dy)
+        x0, x1, y0, y1 = ox // TILE, (ox + size - 1) // TILE, oy // TILE, (oy + size - 1) // TILE
+        for at in [at for at in self.placed if not (x0 - 2 <= at[0] <= x1 + 2 and y0 - 2 <= at[1] <= y1 + 2)]:
+            self.delete(self.placed.pop(at))
+        for iz in range(y0, y1 + 1):
+            for ix in range(x0, x1 + 1):
+                self._put(ix, iz)
+        edge = half * s                              # neighbours, painted one by one between frames
+        self.ahead = [(ix, iz) for iz in range(y0 - 1, y1 + 2) for ix in range(x0 - 1, x1 + 2)
+                      if (ix, iz) not in self.placed and -edge < (ix + 1) * TILE and ix * TILE < edge
+                      and -edge < (iz + 1) * TILE and iz * TILE < edge]
+        if self.ahead and self.painter is None:
+            self.painter = self.after(4, self._paint_ahead)
+        return dx, dy
+
+    def _put(self, ix, iz):
+        if (ix, iz) not in self.placed:
+            self.placed[ix, iz] = self.create_image(ix * TILE - self.ox, iz * TILE - self.oy, anchor="nw",
+                                                    image=self._tile(ix, iz), tags="ground")
+            self.tag_lower(self.placed[ix, iz])
+
+    def _paint_ahead(self):
+        self.painter = None
+        if self.ahead and self.key is not None:
+            self._put(*self.ahead.pop())
+            if self.ahead:
+                self.painter = self.after(4, self._paint_ahead)
 
     # ---- everything that moves
     def refresh(self, force=False):
@@ -162,28 +245,27 @@ class MapView(Surface):
         snap, t = core.snap, core.terrain
         if t is None or snap is None:
             if self.key is not None or force or not self.itemcget(self.empty, "text"):
-                self.key = None
-                self.delete("dyn")
-                self.itemconfigure(self.image, image="")
+                self.key, self.placed, self.ahead = None, {}, []
+                self.delete("dyn", "ground", "tip")
             self.itemconfigure(self.empty, text="The map appears when a battle starts")
             return
-        self.itemconfigure(self.empty, text="")
         if self.ground is not t:
-            self.ground = t
-            self.scale, self.cx, self.cz = self.size / (2 * t.half + 24), 0.0, 0.0
-        key = (id(t), self.size, self.scale, self.cx, self.cz, tuple(self.layers.values()),
-               id(core.works) if self.layers["trench"] else 0, id(core.heat) if self.layers["heat"] else 0)
-        if key != self.key:
-            self.key = key
-            self._paint_ground()
+            self.ground, self.key, self.seen_works = t, None, False
+            self.store.clear()
+            self.itemconfigure(self.empty, text="")
+            self.scale, self.cx, self.cz = round(self.size / (2 * t.half + 24), 6), 0.0, 0.0
+        if self.key is None:
+            self.itemconfigure(self.empty, text="")
+        self._place()
         self._paint_units(snap)
 
     def _paint_units(self, snap):
         own, sides, desk, show = snap["team"], snap["sides"], self.desk, self.layers
-        self.delete("dyn")
+        self.delete("dyn", "fixed")
         self.hits = []
         n, s = self.size, self.scale
-        inside = lambda x, y, m=14: -m < x < n + m and -m < y < n + m
+        # drawn well past the edge, so that a drag has something to bring into view
+        inside = lambda x, y, m=14: -m - 260 < x < n + m + 260 and -m - 260 < y < n + m + 260
         if show["view"]:
             self._camera()
         for b in snap["sheds"] + snap["bases"]:
@@ -346,8 +428,8 @@ class MapView(Surface):
     def _scale_bar(self):
         metres = next(m for m in (500, 200, 100, 50, 20, 10, 5) if m * self.scale < 170 or m == 5)
         n, w = self.size, metres * self.scale
-        self.create_line(n - 16 - w, n - 16, n - 16, n - 16, fill=MUTED, width=2, tags="dyn")
-        self.create_text(n - 16 - w / 2, n - 25, text=f"{metres} m", font=(UI, -12), fill=MUTED, tags="dyn")
+        self.create_line(n - 16 - w, n - 16, n - 16, n - 16, fill=MUTED, width=2, tags="fixed")
+        self.create_text(n - 16 - w / 2, n - 25, text=f"{metres} m", font=(UI, -12), fill=MUTED, tags="fixed")
 
     def _cursor(self):
         """The armed item under the pointer, or a tooltip for whatever is there."""
@@ -432,15 +514,16 @@ class MapView(Surface):
         if not self.desk.armed and self.core.snap:
             self.core.do("camera", at=self.to_world(e.x, e.y))
 
-    def _wheel(self, e):
+    def zoom(self, e):
         wx, wz = self.to_world(e.x, e.y)
-        self.scale = max(0.3, min(14.0, self.scale * (1.25 if e.delta > 0 else 0.8)))
+        # rounded, so that zooming back lands on exactly the same scale and its tiles are used again
+        self.scale = round(max(0.3, min(14.0, self.scale * (1.25 if e.delta > 0 else 0.8))), 6)
         self.cx = wx - (e.x - self.size / 2) / self.scale
         self.cz = wz - (e.y - self.size / 2) / self.scale
         self._soon()
-        return "break"
 
     def _pan_start(self, e):
+        self.delete("tip")
         self.pan = (e.x, e.y, self.cx, self.cz, False)
 
     def _pan_move(self, e):
@@ -450,18 +533,21 @@ class MapView(Surface):
             self.pan = (x, y, cx, cz, moved)
             if moved:
                 self.cx, self.cz = cx - (e.x - x) / self.scale, cz - (e.y - y) / self.scale
-                self._soon()
+                if self.key is not None:
+                    self.move("dyn", *self._place())
 
     def _pan_end(self, e):
         moved = self.pan and self.pan[4]
         self.pan = None
-        if not moved:                              # a plain right click puts the armed item away
+        if moved:
+            self.refresh()
+        else:                                      # a plain right click puts the armed item away
             self.desk.disarm()
 
     def _soon(self):
         if not self.pending:
             self.pending = True
-            self.after(15, self._now)
+            self.after(1, self._now)
 
     def _now(self):
         self.pending = False

@@ -7,6 +7,11 @@
 trainer_settings.json
 battle_reports/
 
+# Built exe
+build/
+dist/
+*.spec
+
 # Python and editor
 .venv/
 __pycache__/

@@ -20,16 +20,25 @@ A trainer and live command panel for single-player and AI skirmish battles in **
 | --- | --- |
 | ![Full view](docs/trainer-full.png) | ![Compact view](docs/trainer-compact.png) |
 
-## Running it
+## Download
 
-You need Windows, 64-bit Python 3.9 or newer, and your own copy of the game.
+Get `DefiladeTrainer.exe` from the [latest release](https://github.com/bolphine/defilade-trainer/releases/latest) and double-click it. You need 64-bit Windows and your own copy of the game, but not Python.
+
+- Start it before or after the game; it connects by itself. Every cheat starts switched off.
+- Close it with the window's X so that changed stats are put back.
+- It keeps its settings and battle reports in the folder it is in.
+- Windows or your antivirus may warn about it, because it isn't signed and, like any trainer, it changes another program's memory. If you'd rather not run the exe, run the source below or build it yourself.
+
+## Running from source
+
+You need Windows and 64-bit Python 3.9 or newer.
 
 ```powershell
 pip install -r requirements.txt
 python defilade_trainer.py
 ```
 
-Start it before or after the game; it connects by itself. Every cheat starts switched off. Close it with the window's X so that changed stats are put back.
+`.\build_exe.ps1` builds `dist\DefiladeTrainer.exe`.
 
 ## Default hotkeys
 

@@ -6,6 +6,7 @@ changed."""
 import csv
 import json
 import os
+import sys
 import time
 import tkinter as tk
 from pathlib import Path
@@ -16,8 +17,10 @@ from defilade_map import INKS, LAYERS, MARKS, NEUTRAL, MapView, describe, side_c
 from defilade_ui import (BACKGROUND, BOLD, DIM, EDGE, ERROR, FIELD, GREEN, HOVER, MONO, MUTED, ORANGE,
                          PANEL, TEXT, UI, Surface, Switch)
 
-SETTINGS = Path(__file__).with_name("trainer_settings.json")
-REPORTS = Path(__file__).with_name("battle_reports")
+# Beside the program. In the exe, __file__ is in a folder that Windows throws away on exit.
+HOME = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+SETTINGS = HOME / "trainer_settings.json"
+REPORTS = HOME / "battle_reports"
 CARD, GAP, HEADER, FOOTER = 372, 14, 116, 52
 MOST_SIDES = 3                    # columns in a card; in a six-way battle they follow the aim
 ON = ("#3e3029", "#795035", "#ffab68")          # fill, edge, text of a chosen or warm button
@@ -200,14 +203,15 @@ class ListCard(Card):
             self.tag_bind(f"row{i}", "<ButtonRelease-1>", lambda e, i=i: self.click(i))
         self.thumb = self.create_rectangle(0, 0, 0, 0, fill="#3b495e", outline="")
         self.over = None
-        self.bind("<MouseWheel>", self.scroll)
 
     def scroll(self, e):
-        if len(self.rows) <= self.ROWS:
-            return None
-        self.offset = max(0, min(len(self.rows) - self.ROWS, self.offset + (-3 if e.delta > 0 else 3)))
+        """Move the list. False when the pointer isn't on it or it can't go any further that way."""
+        offset = max(0, min(len(self.rows) - self.ROWS, self.offset + (-3 if e.delta > 0 else 3)))
+        if e.y < self.TOP - self.STEP / 2 or offset == self.offset:
+            return False
+        self.offset = offset
         self.paint()
-        return "break"
+        return True
 
     def hover(self, i, on):
         self.over = i if on else None
@@ -476,7 +480,6 @@ class SwitchCard(Card):
                 self, 9, 72 + i * 42, 354, lambda k=key: self.desk.toggle(k), self.desk.frames,
                 icon=self.desk.icons[icon], title=title, detail=detail,
                 shortcut=key_text(hot) if hot and len(key_text(hot)) < 10 else None)
-            s.bind("<MouseWheel>", self.desk.wheel)
 
     def refresh(self, snap):
         for key, switch in self.switches.items():
@@ -1612,10 +1615,8 @@ class CommandCenter(tk.Frame):
         self.cards = [make(self) for make in CARDS]
         self.map = self.cards[0].map
         self.places = [self.body.create_window(0, 0, window=c, anchor="nw") for c in self.cards]
-        self.body.bind("<MouseWheel>", self.wheel)
-        for c in self.cards:
-            if not isinstance(c, ListCard):
-                c.bind("<MouseWheel>", self.wheel)
+        self.page_moved = 0.0
+        self.bind_all("<MouseWheel>", self.wheel)
         self.thumb = self.body.create_rectangle(0, 0, 0, 0, fill="#3b495e", outline="")
         self.arrange(width, height, columns)
 
@@ -1698,9 +1699,19 @@ class CommandCenter(tk.Frame):
         self._thumb()
 
     def wheel(self, e):
+        """The wheel, wherever the pointer is. Lists and the map use it first, except while the page
+        is already moving: then whatever slides under the pointer must not catch it."""
+        if self.window.mode != "command":
+            return
+        now = time.monotonic()
+        if now - self.page_moved > 0.4:
+            if e.widget is self.map:
+                return self.map.zoom(e)
+            if isinstance(e.widget, ListCard) and e.widget.scroll(e):
+                return
+        self.page_moved = now
         self.body.yview_scroll(-e.delta, "units")
         self._thumb()
-        return "break"
 
     def _thumb(self):
         a, b = self.body.yview()
@@ -1811,6 +1822,8 @@ class CommandCenter(tk.Frame):
 
     # ---- refresh
     def refresh(self):
+        if self.map.pan:                     # nothing else may take time while the map is dragged
+            return self.map.refresh()
         snap = self.core.snap
         if snap:
             alive = {m["id"] for m in snap["men"] + snap["hulls"] if not m["dead"]}
