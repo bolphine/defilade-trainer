@@ -1,0 +1,66 @@
+# Defilade Trainer
+
+A trainer and live command panel for single-player and AI skirmish battles in **Defilade**, from 1v1 and 1v1v1 up to six sides. Built for ultrawide screens, with a compact mode for everything else.
+
+![Command view](docs/trainer-command.png)
+
+## Features
+
+- **Live map** with units, bases, flags, trenches, mines, supply drops, losses and every squad's orders. Zoom, box-select, and double-click to move the game camera.
+- **Spawn menu** with 77 items: infantry, squads, vehicles, aircraft, buildings, defences, paratroopers and strikes. Place them by clicking the map, once or in repeating waves.
+- **23 switches**, including god mode, infinite ammo, locked resources, instant building and training, one-hit kills and reveal map.
+- **Fine tuning** of speed, damage, rate of fire, reload, accuracy and sight, separately for you and the enemy.
+- **Unit control**: move, teleport, heal, repair, rearm, promote, recruit or kill, by selection or inside a circle.
+- **Information**: forces, economy, trends, outlook, squads, army lists, event feed, base attack warnings, and what each enemy general is planning.
+- **Battles**: set up, start, restart, pause or leave a battle, and change the game speed.
+- **Several enemies** are tracked separately, and cheats can be aimed at one or all of them.
+- Presets, rebindable hotkeys, and battle reports saved as CSV files.
+
+| Full view | Compact view |
+| --- | --- |
+| ![Full view](docs/trainer-full.png) | ![Compact view](docs/trainer-compact.png) |
+
+## Running it
+
+You need Windows, 64-bit Python 3.9 or newer, and your own copy of the game.
+
+```powershell
+pip install -r requirements.txt
+python defilade_trainer.py
+```
+
+Start it before or after the game; it connects by itself. Every cheat starts switched off. Close it with the window's X so that changed stats are put back.
+
+## Default hotkeys
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+F1 / F2 | Soldiers: god mode / infinite ammo |
+| Ctrl+F3 / F4 | Vehicles: god mode / infinite ammo |
+| Ctrl+F5 / F6 | Lock supply / manpower |
+| Ctrl+F7 | Reveal the map |
+| Ctrl+F8 | Heal, repair and rearm everyone |
+| Ctrl+F9 | Pause or resume |
+| Ctrl+F10 / F11 | Slower / faster |
+| Ctrl+F12 | Spawn the last picked item at the game camera |
+
+## Good to know
+
+- **Online matches are read-only.** The trainer is for single player and AI battles.
+- It was developed against version 0.1.239 of the game. A game update may break parts of it.
+- The T-90M and M1A2 can't be spawned, because that version doesn't include their models.
+- If the trainer is force-closed, changed stats stay in the current battle.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `defilade_trainer.py` | Start here: processes, memory access, switches and the trainer thread |
+| `defilade_intel.py` | Reads the game state, battle snapshots, map and events |
+| `defilade_actions.py` | Everything done by calling the game's own functions |
+| `defilade_bridge.py` | How those calls are made |
+| `defilade_ui.py` | The window, full view and compact view |
+| `defilade_command.py`, `defilade_map.py` | The command view and its map |
+| `original/` | The trainer before the command view was added |
+
+This is an unofficial fan project, not affiliated with the makers of Defilade. No game files are included.

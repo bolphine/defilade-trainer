@@ -1,0 +1,17 @@
+# The game's own files: never upload these
+*.pck
+*.exe
+*.CT
+
+# Personal settings and saved reports
+trainer_settings.json
+battle_reports/
+
+# Python and editor
+.venv/
+__pycache__/
+*.pyc
+.idea/
+
+# PyCharm's sample script
+/main.py
