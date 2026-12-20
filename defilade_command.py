@@ -37,7 +37,7 @@ SWITCHES = {
     "steady": ("Steady nerves", "No suppression, no limping", "soldiers"),
     "no_jam": ("No weapon jams", "Clears stoppages at once", "ammo"),
     "god_vehicles": ("God mode", "Restores HP when off", "shield"),
-    "ammo_vehicles": ("Infinite ammo", "All shells, ATGMs & MG belt", "ammo"),
+    "ammo_vehicles": ("Infinite ammo", "Shells, artillery, rockets & MG", "ammo"),
     "no_breakdown": ("No breakdowns", "Mends tracks, never out of fuel", "vehicles"),
     "fast_guns": ("Instant reload", "Main guns and machine guns", "ammo"),
     "auto_service": ("Field workshop", "Heal, repair, rearm every 10 s", "shield"),

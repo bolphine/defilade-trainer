@@ -55,7 +55,7 @@ python defilade_trainer.py
 
 ## Good to know
 
-- **Online matches are read-only.** The trainer is for single player and AI battles.
+- The trainer is for single player and AI battles.
 - It was developed against version 0.1.239 of the game. A game update may break parts of it.
 - The T-90M and M1A2 can't be spawned, because that version doesn't include their models.
 - If the trainer is force-closed, changed stats stay in the current battle.

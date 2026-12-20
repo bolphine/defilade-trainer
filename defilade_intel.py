@@ -69,7 +69,6 @@ STATES = {
     "paused": ("Battle paused", "live"),
     "ended": ("Battle over", "waiting"),
     "closing": ("Match closing", "waiting"),
-    "online": ("Online match", "waiting"),
     "error": ("Trainer error", "error"),
 }
 
@@ -264,11 +263,6 @@ def survey(wk, game, window=None):
 
     if not child and (g.obj("tester_menu") or g.obj("menu")):
         return "menu", info
-    if ng and ng.num("_in_net_match") and link.get("joined"):
-        # a window that mirrors a battle server of its own, seen after that server has gone
-        return ("ended" if g.num("match_over") else "closing"), info
-    if (ng and ng.num("_in_net_match")) or link.get("mp_child") or (live and not child):
-        return "online", info
     if child:
         if win and (win.obj("tester_menu") or win.obj("menu")):
             return "closing", info

@@ -27,7 +27,7 @@ CONTROLS = (
     ("god_soldiers", "God mode", "Revives downed soldiers", "Soldier god mode", "soldiers"),
     ("ammo_soldiers", "Infinite ammo", "Grenades, rockets & smoke", "Infinite soldier ammo", "ammo"),
     ("god_vehicles", "God mode", "Restores HP when off", "Vehicle god mode", "vehicles"),
-    ("ammo_vehicles", "Infinite ammo", "All shells, ATGMs & MG belt", "Infinite vehicle ammo", "ammo"),
+    ("ammo_vehicles", "Infinite ammo", "Shells, artillery, rockets & MG", "Infinite vehicle ammo", "ammo"),
     ("lock_supply", "", "", "Lock supply", "supply"),
     ("lock_manpower", "", "", "Lock manpower", "manpower"),
 )
@@ -580,8 +580,6 @@ class TrainerWindow:
             text, indicator = STATES[state]
         if state in ("live", "paused"):
             text += f"   /   Team {status['team']}" if "team" in status else ""
-        elif state == "online":
-            text += "   /   Read only"
         elif state == "error":
             text += "   /   View details"
         for v, dot, label, details, y in self.headers:

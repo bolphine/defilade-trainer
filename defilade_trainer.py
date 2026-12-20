@@ -16,7 +16,8 @@ Default hotkeys (change them on the Hotkeys card of the command view):
   Ctrl+F1  Soldiers: god mode (HP 10000, downed men stand back up; HP restored when off)
   Ctrl+F2  Soldiers: infinite ammo, magazines, grenades, rockets, smokes
   Ctrl+F3  Vehicles: god mode (previous HP restored when off)
-  Ctrl+F4  Vehicles: infinite shells, stowed rounds, ATGMs, MG belt
+  Ctrl+F4  Vehicles: infinite ammo - tank shells & ATGMs, artillery rounds, helicopter
+           rockets & Hellfires, MG belts
   Ctrl+F5  Lock supply          Ctrl+F6  Lock manpower
   Ctrl+F7  Reveal the map       Ctrl+F8  Heal, repair and rearm everyone
   Ctrl+F9  Pause / resume       Ctrl+F10 / Ctrl+F11  Slower / faster
@@ -24,8 +25,7 @@ Default hotkeys (change them on the Hotkeys card of the command view):
 
 Skirmish runs in a second, headless Defilade.exe that the game window starts (a local server on
 127.0.0.1); the window only mirrors it, so values written there flip back. The trainer attaches
-to that server process whenever it exists, and follows it from match to match. In online matches
-with other people it stays read-only.
+to that server process whenever it exists, and follows it from match to match.
 
 Run:    python defilade_trainer.py                 (start it before or after the game)
         python defilade_trainer.py --diagnose      print the pointer walk, write nothing
@@ -773,6 +773,7 @@ class Core(threading.Thread):
         self.next_read = self.next_slow = self.next_site = self.next_fog = 0.0
         self.match_key = None
         self.base_hp, self.belt, self.tuned = {}, {}, {}
+        self.ammo_floor = {}                 # highest ammo seen, for stores with no _max field
         self.tune_now, self.flags_now = dict(self.tune), dict(self.flags)    # as of the last pass
         self.moods = {}                      # general's object -> {trait: original value}
         self.fog_off = False
@@ -916,6 +917,7 @@ class Core(threading.Thread):
         """Forget everything that belonged to one battle."""
         self.base_hp.clear()
         self.belt.clear()
+        self.ammo_floor.clear()
         self.tuned.clear()
         self.moods.clear()
         self.snap = self.terrain = self.config = self.works = self.heat = None
@@ -1028,8 +1030,7 @@ class Core(threading.Thread):
         if self.state not in ACTIVE + ("ended",) or team is None or not 0 <= team <= 7:
             if self.match_key is not None:
                 self.leave_match()
-            self.drain("Online match: the trainer stays read-only." if self.state == "online"
-                       else "That needs a running battle.", MENU_COMMANDS if self.state == "menu" else ())
+            self.drain("That needs a running battle.", MENU_COMMANDS if self.state == "menu" else ())
             return self.set_status(text=f"{title}\n{self.how}", battle=False)
 
         self.sides = intel.battle_sides(wk, game, int(team))
@@ -1354,6 +1355,36 @@ class Core(threading.Thread):
             top("rockets", rockets)
         top("smokes", wk.get_num(s, "smokes_issued")[0])
 
+    def _top_to_max(self, o, k, mx_name=None):
+        """Raise store `k` to its maximum (member `k`_max, or `mx_name`)."""
+        wk = self.walker
+        x, xv, xt = wk.get_num(o, k)
+        mx = wk.get_num(o, mx_name or k + "_max")[0]
+        if x is not None and mx is not None and x < mx:
+            wk.set_num(xv, xt, mx)
+
+    def _top_pairs(self, o):
+        """Raise every store that has a matching `<name>_max` member up to that max."""
+        for k in list(o.idx):
+            if k + "_max" in o.idx:
+                self._top_to_max(o, k)
+
+    def _floor_up(self, o, k, key, seed=None):
+        """Hold store `k` at the highest value ever seen (optionally seeded from member
+        `seed`), for stores the game gives no _max for, like launcher rounds."""
+        wk = self.walker
+        x, xv, xt = wk.get_num(o, k)
+        if x is None:
+            return
+        floor = self.ammo_floor.get(key, 0)
+        if seed:
+            sv = wk.get_num(o, seed)[0]
+            if sv is not None:
+                floor = max(floor, sv)
+        floor = self.ammo_floor[key] = max(floor, x)
+        if x < floor:
+            wk.set_num(xv, xt, floor)
+
     def fill_vehicle(self, s):
         wk = self.walker
         belt, v, t = wk.get_num(s, "_mg_belt")
@@ -1361,13 +1392,19 @@ class Core(threading.Thread):
             self.belt[s.obj] = max(self.belt.get(s.obj, 0), belt)
             if belt < self.belt[s.obj]:
                 wk.set_num(v, t, self.belt[s.obj])
-        ha = wk.obj_var(s, "hull_ammo")
+        ha = wk.obj_var(s, "hull_ammo")        # tanks, IFVs: shells, stowed rounds, ATGMs
         if ha:
             for k in ("shells", "stow", "tows"):
-                x, xv, xt = wk.get_num(ha, k)
-                mx = wk.get_num(ha, k + "_max")[0]
-                if x is not None and mx is not None and x < mx:
-                    wk.set_num(xv, xt, mx)
+                self._top_to_max(ha, k)
+        heli = wk.obj_var(s, "heli")           # helicopters: rockets, Hellfires (and cannon)
+        if heli:
+            self._top_pairs(heli)
+            self._floor_up(heli, "_cannon_left", ("heli_cannon", s.obj), seed="cannon_burst")
+        lau = wk.obj_var(s, "launcher")        # artillery: loaded rounds and the reserve to reload from
+        if lau:
+            kind = wk.get_num(s, "kind")[0]
+            for k in ("rounds", "reserve_rounds"):
+                self._floor_up(lau, k, ("launcher", kind, k))
 
 
 # ============================================================================ window
