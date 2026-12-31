@@ -8,7 +8,9 @@ A trainer and live command panel for single-player and AI skirmish battles in **
 
 - **Live map** with units, bases, flags, trenches, mines, supply drops, losses and every squad's orders. Zoom, box-select, and double-click to move the game camera.
 - **Spawn menu** with 77 items: infantry, squads, vehicles, aircraft, buildings, defences, paratroopers and strikes. Place them by clicking the map, once or in repeating waves.
-- **23 switches**, including god mode, infinite ammo, locked resources, instant building and training, one-hit kills and reveal map.
+- **25 switches**, including god mode, infinite ammo, locked resources, instant building and training, one-hit kills and reveal map.
+- **Drones you fly yourself**: endless stock and battery, no range limit, and a clear picture instead of video noise.
+- **Team battles**: every player is listed with their own supply, manpower and general. Switches and commands for your side act on your own units only, not on an ally's.
 - **Fine tuning** of speed, damage, rate of fire, reload, accuracy and sight, separately for you and the enemy.
 - **Unit control**: move, teleport, heal, repair, rearm, promote, recruit or kill, by selection or inside a circle.
 - **Information**: forces, economy, trends, outlook, squads, army lists, event feed, base attack warnings, and what each enemy general is planning.
@@ -56,7 +58,8 @@ python defilade_trainer.py
 ## Good to know
 
 - The trainer is for single player and AI battles.
-- It was developed against version 0.1.239 of the game. A game update may break parts of it.
+- It was last tested with version 0.1.277 of the game. A game update may break parts of it.
+- Flags and tickets belong to a whole side, so those switches also help your ally.
 - The T-90M and M1A2 can't be spawned, because that version doesn't include their models.
 - If the trainer is force-closed, changed stats stay in the current battle.
 
@@ -68,6 +71,7 @@ python defilade_trainer.py
 | `defilade_intel.py` | Reads the game state, battle snapshots, map and events |
 | `defilade_actions.py` | Everything done by calling the game's own functions |
 | `defilade_bridge.py` | How those calls are made |
+| `defilade_drone.py` | Drones you fly yourself: range, battery and picture |
 | `defilade_ui.py` | The window, full view and compact view |
 | `defilade_command.py`, `defilade_map.py` | The command view and its map |
 | `original/` | The trainer before the command view was added |

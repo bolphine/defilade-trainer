@@ -63,6 +63,23 @@ class Vec2i(tuple):
         return super().__new__(cls, (int(x), int(y)))
 
 
+class Vec2(tuple):
+    """A Vector2 argument."""
+    def __new__(cls, x, y):
+        return super().__new__(cls, (float(x), float(y)))
+
+
+class Color(tuple):
+    """A Color argument: red, green, blue, alpha from 0 to 1."""
+    def __new__(cls, r, g, b, a=1.0):
+        return super().__new__(cls, (float(r), float(g), float(b), float(a)))
+
+
+class Raw(bytes):
+    """A value the game returned, handed back to it untouched: arrays, dictionaries, callables.
+    The bridge never frees what a call returned, so the value is still alive."""
+
+
 INF3 = Vec3(float("inf"), float("inf"), float("inf"))
 
 
@@ -75,6 +92,8 @@ class Bridge:
         self.si = 0
         self.call_name = 0
         self.names = {}          # script -> {function name: StringName pointer}
+        self.kept = {}           # string data -> its address in the game
+        self.room = (0, 0)       # address and size of what is left for more strings
         self.lock = threading.Lock()
         k32.VirtualAllocEx.restype = ctypes.c_void_p
         k32.VirtualAllocEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
@@ -154,7 +173,7 @@ class Bridge:
 
     # ---- marshalling
     def _variant(self, value, heap):
-        """24 bytes of a Variant. Strings are placed in `heap` with a reference of our own."""
+        """24 bytes of a Variant."""
         if value is None:
             return bytes(24)
         if isinstance(value, bool):
@@ -167,15 +186,36 @@ class Bridge:
             return struct.pack("<Q3fI", 9, *value, 0)
         if isinstance(value, Vec2i):
             return struct.pack("<Q2iQ", 6, *value, 0)
+        if isinstance(value, Vec2):
+            return struct.pack("<Q2fQ", 5, *value, 0)
+        if isinstance(value, Color):
+            return struct.pack("<Q4f", 20, *value)
+        if isinstance(value, Raw):
+            return bytes(value).ljust(24, b"\0")[:24]
         if hasattr(value, "oid"):
             return struct.pack("<QQQ", 24, value.oid, value.ptr)
         if isinstance(value, str):
             text = value.encode("utf-32-le") + bytes(4)
             n = len(text) // 4
             # A large reference count: the game may copy and drop the string, never free it.
-            at = heap.add(struct.pack("<4Q", 1 << 20, n, n, 0) + text, 16) + 0x20
-            return struct.pack("<QQQ", 4, at, 0)
+            return struct.pack("<QQQ", 4, self._keep(struct.pack("<4Q", 1 << 20, n, n, 0) + text) + 0x20, 0)
         raise TypeError(f"can't pass {type(value).__name__} to the game")
+
+    def _keep(self, raw):
+        """Address of a string in the game that is never overwritten. The game keeps strings it is
+        given (as a dictionary key, say), so they can't live in the arguments, which every batch reuses."""
+        if raw not in self.kept:
+            size = -(-len(raw) // 16) * 16
+            if size > self.room[1]:
+                block = self.k32.VirtualAllocEx(self.p.h, None, max(SIZE, size), 0x3000, 0x04)
+                if not block:
+                    raise BridgeError("couldn't allocate memory in the game")
+                self.room = (block, max(SIZE, size))
+            at, left = self.room
+            if not self.p.write(at, raw):
+                raise BridgeError("couldn't write to the game")
+            self.kept[raw], self.room = at, (at + size, left - size)
+        return self.kept[raw]
 
     def _record(self, target, method, args, heap):
         key = self.functions(target.scr).get(method) if getattr(target, "scr", 0) else None
@@ -194,14 +234,15 @@ class Bridge:
         return struct.pack("<4QI", ptr, oid, key, table, len(args)).ljust(RECORD, b"\0")
 
     # ---- calls
-    def batch(self, calls, timeout=2.0):
-        """Run [(target, method, *args), ...] in one frame. Returns [(value, error or None), ...]."""
+    def batch(self, calls, timeout=2.0, raw=False):
+        """Run [(target, method, *args), ...] in one frame. Returns [(value, error or None), ...];
+        with raw=True the value is the returned Variant itself, to pass to a later call."""
         out = []
         for i in range(0, len(calls), MAX_CALLS):
-            out += self._batch(calls[i:i + MAX_CALLS], timeout)
+            out += self._batch(calls[i:i + MAX_CALLS], timeout, raw)
         return out
 
-    def _batch(self, calls, timeout):
+    def _batch(self, calls, timeout, as_raw=False):
         p = self.p
         with self.lock:
             if not self.ready:
@@ -231,11 +272,12 @@ class Bridge:
         for i in range(len(calls)):
             rec = raw[i * RECORD:(i + 1) * RECORD]
             err = struct.unpack_from("<i", rec, 0x40)[0]
-            out.append((self.w.decode(rec[0x28:0x40]), ERRORS.get(err, f"error {err}") if err else None))
+            value = Raw(rec[0x28:0x40]) if as_raw else self.w.decode(rec[0x28:0x40])
+            out.append((value, ERRORS.get(err, f"error {err}") if err else None))
         return out
 
-    def call(self, target, method, *args, timeout=2.0):
-        value, error = self.batch([(target, method, *args)], timeout)[0]
+    def call(self, target, method, *args, timeout=2.0, raw=False):
+        value, error = self.batch([(target, method, *args)], timeout, raw)[0]
         if error:
             raise BridgeError(f"{method}: {error}")
         return value

@@ -47,6 +47,8 @@ MAPS = (("Desert", 9), ("Desert river", 10), ("Soviet city", 12), ("Industrial t
         ("City and works", 14), ("Eastern village", 15), ("The capital", 16), ("Realistic autumn", 17),
         ("Map generator", 11))
 FACTIONS = ("West", "East", "Rebels")
+BOTS = (("Gambit", "experimental_gambit"), ("Echelon", "experimental_frontal"), ("Spearhead", "experimental_v2"),
+        ("Dem", "experimental_dem"), ("Player 1", "experimental_player1"), ("Experimental", "experimental"))
 
 PROPER = {3, 6, 7, 8, 9, 12, 15, 16, 17, 18, 19, 20, 21, 22, 26, 27, 28, 29, 30, 31}    # model names
 
@@ -76,24 +78,31 @@ STATES = {
 class Sides(list):
     """[your team, every enemy team] and what the game calls each of them."""
     names = {}
+    people = 1                    # playing, you included; every other seat is the computer's
+    force = 0                     # your number among the players of your side
+    allied = False                # your side has more players than you
 
     def top(self, n):
         out = Sides(self[:n])
-        out.names = self.names
+        out.__dict__.update(self.__dict__)
         return out
 
 
 def side_name(team, sides):
-    """You / Enemy, or You / Red / Rebels once there are two enemies."""
+    """You / Enemy, or You / Red / Rebels once there are two enemies. Team: you and your allies."""
     if team == sides[0]:
-        return "You"
+        return "Team" if getattr(sides, "allied", False) else "You"
     if team not in sides:
         return "Nobody"
     return "Enemy" if len(sides) == 2 else getattr(sides, "names", {}).get(team) or f"Side {team + 1}"
 
 
+def possessive(who):
+    return {"You": "Your", "Team": "Your side's", "Rebels": "Rebel"}.get(who, who)
+
+
 def whose(team, sides):
-    return {"You": "Your", "Rebels": "Rebel"}.get(side_name(team, sides), side_name(team, sides))
+    return possessive(side_name(team, sides))
 
 
 def tone_of(team, sides):
@@ -111,7 +120,116 @@ def battle_sides(wk, game, team):
     table = wk.statics(game.scr, 1).get("TEAM_NAME") or []        # set by the game for each match
     called = [str(table[t]).title().replace(" Ii", " II") if t < len(table) else name(TEAMS, t, f"Side {t + 1}") for t in range(n)]
     sides.names = {t: called[t] if called.count(called[t]) == 1 else f"{called[t]} {t + 1}" for t in sides}
+    sides.force = int(max(0, wk.get_num(game, "player_force")[0] or 0))
+    sn = wk.obj_var(game, "supply")
+    sides.people = others(wk, game, cfg)
+    sides.allied = bool(sn and len(purses(wk, sn, "supply", team)) > 1)
     return sides
+
+
+def others(wk, game, cfg):
+    """How many people are playing, you included. The game keeps an exact head count, so battles against
+    the computer always have one, although they too run on a (local) server."""
+    ng, mp = wk.obj_var(game, "net_game"), wk.constant(game.scr, MPLAY)
+    match = (wk.statics(mp.ptr, 1).get("_mp") if mp is not None else None) or {}
+    versus = bool(cfg and cfg.num("versus"))
+    return max(match.get("people") or 1, 2 if versus or ng and wk.get_bool(ng, "_in_net_match") else 1)
+
+
+def purses(wk, sn, res, team):
+    """Addresses of a side's supply or manpower, one for each of its players."""
+    return wk.purse_slots(sn, res, team)
+
+
+def own_purse(wk, sn, res, sides):
+    mine = purses(wk, sn, res, sides[0])
+    return mine[sides.force if sides.force < len(mine) else 0] if mine else None
+
+
+def funds(wk, sn, res, team, sides):
+    """The addresses that supply and manpower cheats write to: yours, or every player's of another side."""
+    mine = own_purse(wk, sn, res, sides) if team == sides[0] else None
+    return [mine] if mine else purses(wk, sn, res, team)
+
+
+def players(wk, game, sn, sides):
+    """Everyone in the battle, side by side. A side's players are numbered from 0 (the game calls
+    that the force), and units, buildings and purses carry the number of the player they belong to."""
+    seats = wk.constant(game.scr, "RTS_SEAT")
+    table = wk.statics(seats.ptr, 2) if seats is not None else {}
+    minds = {}
+    for r in table.get("made") or ():
+        v = view(wk, wk.inst(r.ptr)) if r else None
+        if v:
+            minds[v.num("seat_team"), v.num("seat_force")] = v
+    out = []
+    for team in sides:
+        money = {res: [wk.p.d(a) for a in purses(wk, sn, res, team)] if sn else [] for res in ("supply", "manpower")}
+        n = max(1, len(money["supply"]))
+        crew = []
+        for force in range(n):
+            me = team == sides[0] and force == (sides.force if sides.force < n else 0)
+            bot = ((table.get("bots") or {}).get(team) or {}).get(force) or ""
+            if me or bot or n == 1 or sides.people > 1:      # otherwise the seat was left empty
+                crew.append({"team": team, "force": force, "me": me,
+                             "general": bot_name(bot) or ("" if me or sides.people < 2 else "Person"),
+                             "mind": minds.get((team, force)),
+                             **{res: x[force] if force < len(x) else None for res, x in money.items()}})
+        base, others = "Ally" if team == sides[0] else side_name(team, sides), [p for p in crew if not p["me"]]
+        for i, p in enumerate(others):
+            p["who"] = base if len(others) == 1 else f"{base} {i + 1}"
+        for p in crew:
+            p.setdefault("who", "You")
+        out += sorted(crew, key=lambda p: not p["me"])
+    return out
+
+
+def bot_name(bot):
+    return next((t for t, k in BOTS if k == bot), bot.replace("experimental", "").replace("_", " ").strip().title())
+
+
+def owner(m, snap):
+    """The player a unit or building belongs to, or None where the game doesn't say."""
+    crew = [p for p in snap["players"] if p["team"] == m["team"]]
+    return crew[0] if len(crew) == 1 else next((p for p in crew if p["force"] == m.get("force")), None)
+
+
+def owner_name(m, snap):
+    p = owner(m, snap)
+    return p["who"] if p else side_name(m["team"], snap["sides"])
+
+
+def owned(m, snap):
+    """Yours, not just your side's."""
+    p = owner(m, snap)
+    return p["me"] if p else m["team"] == snap["team"] and m.get("force") in (None, -1, snap["sides"].force)
+
+
+def own_jobs(wk, trench, sides, known):
+    """Cells of your unfinished building work. Everything men or diggers build, from a base to a
+    sandbag, is a job in this one table from the moment it is placed. `known` keeps other players'
+    jobs from one call to the next, so that only new ones have to be read."""
+    t, raw = wk.variant(wk.var(trench, "works"))
+    q = struct.unpack_from("<Q", raw)[0] if t == 27 else 0
+    e = wk.p.q(q + 0x20) if q > 0x10000 else 0
+    mine, seen = [], {}
+    while e and e > 0x10000 and len(seen) + len(mine) < 20000:
+        node = wk.p.read(e, 0x40)
+        if not node:
+            break
+        cell, job = wk.decode(node[0x10:0x28], 0), struct.unpack_from("<Q", node, 0x30)[0]
+        if known.get(cell) == job:
+            seen[cell] = job
+        else:
+            what = wk.decode(node[0x28:0x40], 1)
+            if isinstance(what, dict) and what.get("team") == sides[0] and what.get("by") in (None, -1, sides.force):
+                mine.append(cell)
+            else:
+                seen[cell] = job
+        e = struct.unpack_from("<Q", node)[0]
+    known.clear()
+    known.update(seen)
+    return mine
 
 
 # What a unit costs in the game's own shop, used to weigh armies against each other
@@ -329,8 +447,13 @@ def snapshot(wk, game, sides):
     snap["drops"] = parachutes(wk, game)
     if sn:
         supply_side(wk, sn_o, sn, snap, sides)
+    snap["players"] = players(wk, game, sn_o, sides)
     ai = view(wk, g.obj("rts_commander"))
-    snap["ai"] = {t: commander(wk, ai, t) for t in sides[1:]} if ai else {}
+    snap["ai"] = {}                              # (team, player) -> what that general is up to
+    for p in [p for p in snap["players"] if p["general"]] or [{"team": t, "force": 0} for t in sides[1:]]:
+        mind = p.get("mind") or ai
+        if mind:
+            snap["ai"][p["team"], p["force"]] = {**commander(wk, mind, p["team"]), "who": p.get("who") or side_name(p["team"], sides)}
     return snap
 
 
@@ -383,7 +506,7 @@ def soldier(wk, o):
     kind = wk.memo(o.obj, "kind", lambda: (lambda c: c.num("kind", 0) if c else 0)(view(wk, v.obj("cls"))))
     m = {"id": o.obj, "man": True, "kind": kind, "team": v.num("team", -1), "x": at[0], "y": at[1],
          "z": at[2], "yaw": yaw_of(wk.basis(o.obj)), "hp": v.num("hp", 0.0), "dead": bool(v.num("dead")),
-         "downed": bool(v.num("downed")), "surrendered": bool(v.num("surrendered")),
+         "downed": bool(v.num("downed")), "surrendered": bool(v.num("surrendered")), "force": v.num("force", 0),
          "ammo": v.num("ammo", 0), "mags": v.num("spare_mags", 0), "nades": v.num("grenades", 0),
          "rockets": v.num("rockets", 0), "smokes": v.num("smokes", 0),
          "suppression": v.num("suppression", 0.0), "below": bool(v.num("below")),
@@ -421,7 +544,7 @@ def vehicle(wk, o):
     kind = v.num("kind", 0)
     m = {"id": o.obj, "man": False, "kind": kind, "name": name(VEHICLES, kind), "team": v.num("team", -1),
          "x": at[0], "y": at[1], "z": at[2], "yaw": yaw_of(wk.basis(o.obj)), "hp": v.num("hp", 0.0),
-         "dead": bool(v.num("dead")), "downed": False, "surrendered": False,
+         "dead": bool(v.num("dead")), "downed": False, "surrendered": False, "force": v.num("force", 0),
          "speed": abs(v.num("_speed", 0.0)), "to": v.vec("dest"), "belt": v.num("_mg_belt", 0),
          "fuel_dry": bool(v.num("fuel_dry")), "abandoned": bool(v.num("gave_up")), "below": False,
          "tracks": sum(1 for x in v.any("track_gone") or () if x)}
@@ -434,18 +557,19 @@ def vehicle(wk, o):
 
 
 def supply_side(wk, sn_o, sn, snap, sides):
-    for key in ("supply", "manpower"):
-        vals = numbers(wk, sn_o, key)
-        snap[key] = [vals[t] if 0 <= t < len(vals) else None for t in sides]
-    earned = sn.any("earned") or {}
-    snap["earned"] = [earned.get(t, 0.0) for t in sides]
-    snap["stock"] = {k: [(sn.any(k) or {}).get(t, 0) for t in sides]
+    for key in ("supply", "manpower"):           # what you can spend yourself, and each enemy side's total
+        mine = own_purse(wk, sn_o, key, sides)
+        found = [[mine] if mine else []] + [purses(wk, sn_o, key, t) for t in sides[1:]]
+        snap[key] = [sum(wk.p.d(a) or 0.0 for a in slots) if slots else None for slots in found]
+    earned = sn.any("earned") or {}              # the game only counts this for a whole side
+    snap["earned"] = [None if t == sides[0] and sides.allied else earned.get(t, 0.0) for t in sides]
+    snap["stock"] = {k: [stocked(sn.any(k) or {}, t, sides) for t in sides]
                      for k in ("strikes", "jets", "jdams", "mines", "napalms", "nukes")}
     for o in objects(wk, sn_o, "fobs"):
         b, at = view(wk, o), wk.origin(o.obj)
         if b and at:
             snap["bases"].append({
-                "site": "base", "id": o.obj, "team": b.num("team", -1), "x": at[0], "z": at[2], "hp": b.num("hp", 0.0),
+                "site": "base", "id": o.obj, "team": b.num("team", -1), "force": b.num("force", 0), "x": at[0], "z": at[2], "hp": b.num("hp", 0.0),
                 "max": max(900.0 if b.num("post") else 1440.0, b.num("hp", 0.0)), "built": bool(b.num("built")),
                 "ammo": b.num("ammo", 0.0), "main": bool(b.num("og")), "post": bool(b.num("post")),
                 "contested": bool(b.num("contested")), "men": b.num("defenders", 0),
@@ -455,7 +579,7 @@ def supply_side(wk, sn_o, sn, snap, sides):
         if f and at:
             q = f.any("queue") or []
             snap["sheds"].append({
-                "site": "shed", "id": o.obj, "team": f.num("team", -1), "x": at[0], "z": at[2], "hp": f.num("hp", 0.0),
+                "site": "shed", "id": o.obj, "team": f.num("team", -1), "force": f.num("force", 0), "x": at[0], "z": at[2], "hp": f.num("hp", 0.0),
                 "max": 700.0, "kind": f.num("kind", 0), "name": name(FACILITIES, f.num("kind")),
                 "built": bool(f.num("built")), "queue": len(q), "cycle": f.num("_cycle_t", 0.0),
                 "next": unit_name(f.num("kind", 0), q[0]) if q and isinstance(q[0], int) else ""})
@@ -476,6 +600,13 @@ def supply_side(wk, sn_o, sn, snap, sides):
         snap["bleed"] = [bl[s] if 0 <= s < len(bl) else 0 for s in sides]
         lost = cq.any("lost", 2) or []
         snap["lost"] = [lost[s] if 0 <= s < len(lost) and isinstance(lost[s], dict) else {} for s in sides]
+
+
+def stocked(table, team, sides):
+    """Air strikes in hand. Sides with several players file them under 16 x (player + 1) + team."""
+    if team == sides[0]:
+        return table.get(team, 0) + table.get(16 * (sides.force + 1) + team, 0)
+    return sum(n for key, n in table.items() if key % 16 == team)
 
 
 def commander(wk, ai, foe):
@@ -688,7 +819,7 @@ class History:
         if old is None or old["clock"] > snap["clock"] + 1:
             return
         sides = snap["sides"]
-        who, tone_for = lambda t: whose(t, sides), lambda t: tone_of(t, sides)
+        who, tone_for = lambda m: possessive(owner_name(m, snap)), lambda t: tone_of(t, sides)
         was = {m["id"]: m for m in old["men"] + old["hulls"]}
         fresh, fallen = {}, {}
         for m in snap["men"] + snap["hulls"]:
@@ -699,27 +830,27 @@ class History:
                 m["name"] if m["kind"] in PROPER else m["name"].lower()
             if p is None or p["team"] != m["team"] or p["man"] != m["man"]:
                 if not m["dead"]:
-                    key = (m["team"], label)
+                    key = (who(m), label)
                     fresh.setdefault(key, [0, at, tone])[0] += 1
                 continue
             if m["dead"] and not p["dead"]:
                 self.graves.append((snap["clock"], m["x"], m["z"], m["team"]))
                 tally = self.lost if m["man"] else self.hulls_lost
                 tally[m["team"]] = tally.get(m["team"], 0) + 1
-                key = (m["team"], label, "killed" if m["man"] else "destroyed")
+                key = (who(m), label, "killed" if m["man"] else "destroyed")
                 fallen.setdefault(key, [0, at, tone, m["name"] if m["man"] else ""])[0] += 1
             elif m["downed"] and not p["downed"]:
-                fallen.setdefault((m["team"], label, "down"), [0, at, tone, ""])[0] += 1
+                fallen.setdefault((who(m), label, "down"), [0, at, tone, ""])[0] += 1
             elif m["surrendered"] and not p["surrendered"]:
-                self.say(f"{who(m['team'])} {label} surrendered", tone, at)
+                self.say(f"{who(m)} {label} surrendered", tone, at)
         for m in was.values():                     # removed without being seen dead
             if not m["dead"] and m["downed"]:
                 self.lost[m["team"]] = self.lost.get(m["team"], 0) + 1
         for (t, label, fate), (n, at, tone, who_is) in fallen.items():
-            self.say(f"{who(t)} {label} {f'x{n} ' if n > 1 else ''}{fate}"
+            self.say(f"{t} {label} {f'x{n} ' if n > 1 else ''}{fate}"
                      + (f" - {who_is}" if who_is and n == 1 else ""), tone, at)
         for (t, label), (n, at, tone) in fresh.items():
-            self.say(f"{who(t)} {label}{f' x{n}' if n > 1 else ''} arrived", tone, at)
+            self.say(f"{t} {label}{f' x{n}' if n > 1 else ''} arrived", tone, at)
         for key, what in (("bases", "base"), ("sheds", None), ("flags", None)):
             before = {b["id"]: b for b in old[key]}
             for b in snap[key]:
@@ -728,22 +859,22 @@ class History:
                 at, tone = (b["x"], b["z"]), tone_for(b["team"])
                 if p is None:
                     if key != "flags":
-                        self.say(f"{who(b['team'])} {label} site laid out", tone, at)
+                        self.say(f"{who(b)} {label} site laid out", tone, at)
                 elif p["team"] != b["team"]:
                     taker = side_name(b["team"], sides)
-                    taker = {"You": "you", "Enemy": "the enemy", "Rebels": "the Rebels"}.get(taker, taker)
+                    taker = {"You": "you", "Team": "your side", "Enemy": "the enemy", "Rebels": "the Rebels"}.get(taker, taker)
                     self.say(label[:1].upper() + label[1:] + (f" taken by {taker}" if b["team"] >= 0
                                                               else " is neutral again"), tone, at)
                 elif key != "flags" and b["built"] and not p["built"]:
-                    self.say(f"{who(b['team'])} {label} completed", tone, at)
+                    self.say(f"{who(b)} {label} completed", tone, at)
             for b in before.values():
                 if key != "flags":
-                    self.say(f"{who(b['team'])} {what or b['name'].lower()} destroyed",
+                    self.say(f"{who(b)} {what or b['name'].lower()} destroyed",
                              tone_for(b["team"]), (b["x"], b["z"]))
         self._warn(old, snap)
         for t, ai in snap["ai"].items():
             if ai.get("note") and ai["note"] != old["ai"].get(t, {}).get("note"):
-                self.say(f"{who(t)} general: {ai['note']}", "ai")
+                self.say(f"{possessive(ai['who'])} general: {ai['note']}", "ai")
         if snap["over"] and not old["over"]:
             self.say(("Victory" if snap["winner"] == snap["team"] else "Defeat") + f" - {snap['reason']}", "info")
 

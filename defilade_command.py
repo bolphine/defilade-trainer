@@ -13,7 +13,7 @@ from pathlib import Path
 
 import defilade_intel as intel
 from defilade_actions import BOTS, GRAPHICS, LANES, LAYOUTS, MAX_SPAWN, SPAWN_TABS
-from defilade_map import INKS, LAYERS, MARKS, NEUTRAL, MapView, describe, side_colour
+from defilade_map import ALLY, INKS, LAYERS, MARKS, NEUTRAL, MapView, describe, side_colour, unit_colour
 from defilade_ui import (BACKGROUND, BOLD, DIM, EDGE, ERROR, FIELD, GREEN, HOVER, MONO, MUTED, ORANGE,
                          PANEL, TEXT, UI, Surface, Switch)
 
@@ -23,6 +23,7 @@ SETTINGS = HOME / "trainer_settings.json"
 REPORTS = HOME / "battle_reports"
 CARD, GAP, HEADER, FOOTER = 372, 14, 116, 52
 MOST_SIDES = 3                    # columns in a card; in a six-way battle they follow the aim
+MOST_PLAYERS = 6
 ON = ("#3e3029", "#795035", "#ffab68")          # fill, edge, text of a chosen or warm button
 OFF = ("#151d28", "#354254", MUTED)
 RED = ("#3a2329", "#7a3d45", "#ff9d9d")
@@ -44,11 +45,13 @@ SWITCHES = {
     "lock_supply": ("Lock supply", "Holds the value set below", "supply"),
     "lock_manpower": ("Lock manpower", "Holds the value set below", "manpower"),
     "god_bases": ("Invincible bases", "Full HP and ammo, no capture", "shield"),
-    "fast_build": ("Instant building", "Sites finish as they're placed", "resources"),
+    "fast_build": ("Instant building", "Whatever you place is built at once", "resources"),
     "fast_train": ("Instant training", "Units leave at once", "manpower"),
     "free_strikes": ("Endless air support", "One of each strike, always", "ammo"),
     "hold_flags": ("Hold every flag", "Captured flags turn back", "own"),
     "lock_tickets": ("Tickets never drop", "Held at the starting count", "own"),
+    "free_drones": ("Unlimited drones", "Fly it yourself: stock and battery last", "ammo"),
+    "drone_view": ("Drone range and clear view", "No range limit, jamming, noise or haze", "live"),
     "drain_supply": ("No enemy supply", "Held at zero", "supply"),
     "drain_manpower": ("No enemy manpower", "Held at zero", "manpower"),
     "foe_dry": ("Enemy out of ammo", "Rifles, rockets and shells", "ammo"),
@@ -223,6 +226,23 @@ class ListCard(Card):
 
     def chosen(self, key):
         pass
+
+    @staticmethod
+    def by_owner(snap, items, sample=lambda m: m):
+        """[(heading row, items)] for each player who owns some of `items`; no headings if it is one."""
+        groups = {}
+        for m in items:
+            groups.setdefault(intel.owner_name(sample(m), snap), []).append(m)
+        if len(groups) < 2:
+            return [((), items)]
+        order = {p["who"]: (i, p) for i, p in enumerate(snap["players"])}
+        out = []
+        for who in sorted(groups, key=lambda w: order.get(w, (99,))[0]):
+            p = order.get(who, (0, {}))[1]
+            title = who.upper() + (f"  {p['general']}" if p.get("general") else "")
+            ink = unit_colour(sample(groups[who][0]), snap, True)
+            out.append((((None, ((18, title, ink, "w"), (350, str(len(groups[who])), ink, "e")), False),), groups[who]))
+        return out
 
     def fill(self, rows):
         self.rows = rows
@@ -409,6 +429,53 @@ class ForcesCard(Card):
                 [hist.lost.get(t, 0) for t in sides], [hist.hulls_lost.get(t, 0) for t in sides]]
 
 
+class PlayersCard(Card):
+    """Who is in the battle: one line for every player, yours first."""
+    ICON, TITLE, HEIGHT = "own", "Players", 62 + 47 * MOST_PLAYERS
+
+    def build(self):
+        self.lines_ = []
+        for i in range(MOST_PLAYERS):
+            y = 68 + i * 47
+            self.lines_.append((
+                self.label(18, y, "", 14, TEXT, BOLD), self.label(354, y, "", 13, MUTED, anchor="e"),
+                [(self.create_image(27 + j * 84, y + 21, image=self.desk.icons[res], state="hidden"),
+                  self.label(40 + j * 84, y + 21, "", 14, TEXT, MONO)) for j, res in enumerate(("supply", "manpower"))],
+                [self.chip(x, y + 10, w, t, lambda i=i, r=r, n=n: self.give(i, r, n), height=22)
+                 for x, w, t, r, n in ((190, 42, "+5k", "supply", 5000), (236, 34, "0", "supply", None),
+                                       (278, 38, "+50", "manpower", 50), (320, 34, "0", "manpower", None))]))
+
+    def give(self, i, res, amount):
+        crew = self.core.snap["players"] if self.core.snap else []
+        if i >= len(crew):
+            return
+        p = crew[i]
+        if amount is None:
+            self.core.pending.put((res, (p["team"], p["force"]), 0.0))
+        else:
+            self.core.do("credit", res=res, team=p["team"], force=p["force"], amount=amount)
+
+    def refresh(self, snap):
+        crew = snap["players"][:MOST_PLAYERS] if snap else []
+        for i, (who, army, money, chips) in enumerate(self.lines_):
+            p = crew[i] if i < len(crew) else None
+            for c in chips:
+                c.show(p is not None)
+            for (icon, value), res in zip(money, ("supply", "manpower")):
+                self.put(icon, state="normal" if p else "hidden")
+                self.put(value, text=short(p[res]) if p else "")
+            if not p:
+                self.put(who, text="", fill=TEXT)
+                self.put(army, text="")
+                continue
+            mine = lambda m: intel.owner(m, snap) is p and not m["dead"] and not m["surrendered"]
+            men, cars = sum(map(mine, snap["men"])), sum(map(mine, snap["hulls"]))
+            self.put(who, text=p["who"] + (f"  {p['general']}" if p["general"] else ""),
+                     fill=ALLY[1] if p["team"] == snap["team"] and not p["me"] else side_colour(p["team"], snap["sides"], True))
+            self.put(army, text=f"{men} men, {cars} vehicles")
+        self.put(self.note, text=f"{len(snap['players'])} in the battle" if crew else "")
+
+
 class EconomyCard(Card):
     ICON, TITLE, HEIGHT = "resources", "Economy", 420
     STOCK = (("strikes", "Air strike"), ("jets", "Su-35"), ("jdams", "Guided bomb"), ("mines", "Mine drop"),
@@ -458,7 +525,7 @@ class EconomyCard(Card):
             self.put(icon, state="normal" if here else "hidden")
             more.show(here)
             none.show(here)
-            self.put(who, text=intel.side_name(sides[i], sides) if here else "", fill=INKS[i])
+            self.put(who, text=("You" if i == 0 else intel.side_name(sides[i], sides)) if here else "", fill=INKS[i])
             values = snap.get(res) if snap else None
             self.put(now, text="" if not here else short(values[i]) if values else "—")
             r = self.core.history.income(res, i) if snap and here else None
@@ -488,8 +555,8 @@ class SwitchCard(Card):
 
 class TroopSwitches(SwitchCard):
     ICON, TITLE = "soldiers", "Your soldiers"
-    KEYS = ("god_soldiers", "ammo_soldiers", "steady", "no_jam", "auto_service")
-    HEIGHT = 56 + 42 * 5 + 4
+    KEYS = ("god_soldiers", "ammo_soldiers", "steady", "no_jam", "auto_service", "free_drones", "drone_view")
+    HEIGHT = 56 + 42 * 7 + 4
 
 
 class HullSwitches(SwitchCard):
@@ -688,7 +755,7 @@ class SpawnCard(Card):
         for i, c in enumerate(self.sides):
             c.show(i < len(shown))
             if i < len(shown):
-                c.set(shown[i] == self.desk.spawn_side, intel.side_name(sides[shown[i]], sides))
+                c.set(shown[i] == self.desk.spawn_side, "You" if shown[i] == 0 else intel.side_name(sides[shown[i]], sides))
         for c, item in zip(self.items, SPAWN_TABS[self.tab][1]):
             c.set(bool(armed and armed[1] == "spawn" and armed[2] is item))
         n = len(self.core.waves)
@@ -1034,22 +1101,26 @@ class RosterCard(ListCard):
         self.order.set(text=self.ORDERS[self.by][0])
         units.sort(key=self.ORDERS[self.by][1])
         rows = []
-        for m in units:
-            full = 100.0 if m["man"] else m["max"]
-            share = m["hp"] / full if full else 0
-            hp = GREEN if share > 0.6 else ORANGE if share > 0.25 else ERROR
-            if m["man"]:
-                state = "Downed" if m["downed"] else "Surrendered" if m["surrendered"] else m.get("mind", "")
-                cells = ((18, intel.name(intel.SOLDIER_TAG, m["kind"], "?"), DIM, "w"), (44, clip(m["name"], 21), TEXT, "w"),
-                         (236, clip(state, 17), MUTED, "center"), (350, f"{m['hp']:.0f}", hp, "e"))
-            else:
-                state = "Abandoned" if m["abandoned"] else "Track off" if m["tracks"] else \
-                    f"{m['speed'] * 3.6:.0f} km/h" if m["speed"] > 0.3 else "Parked"
-                cells = ((18, clip(m["name"], 22), TEXT, "w"), (236, state, MUTED, "center"),
-                         (350, f"{m['hp']:.0f} / {m['max']:.0f}", hp, "e"))
-            rows.append((m["id"], cells, m["id"] in self.desk.selected))
-        self.put(self.note, text=f"{len(rows)} alive" if snap else "")
+        for heading, group in self.by_owner(snap, units) if snap else ():
+            rows += heading
+            rows += [self.line(m) for m in group]
+        self.put(self.note, text=f"{len(units)} alive" if snap else "")
         self.fill(rows)
+
+    def line(self, m):
+        full = 100.0 if m["man"] else m["max"]
+        share = m["hp"] / full if full else 0
+        hp = GREEN if share > 0.6 else ORANGE if share > 0.25 else ERROR
+        if m["man"]:
+            state = "Downed" if m["downed"] else "Surrendered" if m["surrendered"] else m.get("mind", "")
+            cells = ((18, intel.name(intel.SOLDIER_TAG, m["kind"], "?"), DIM, "w"), (44, clip(m["name"], 21), TEXT, "w"),
+                     (236, clip(state, 17), MUTED, "center"), (350, f"{m['hp']:.0f}", hp, "e"))
+        else:
+            state = "Abandoned" if m["abandoned"] else "Track off" if m["tracks"] else \
+                f"{m['speed'] * 3.6:.0f} km/h" if m["speed"] > 0.3 else "Parked"
+            cells = ((18, clip(m["name"], 22), TEXT, "w"), (236, state, MUTED, "center"),
+                     (350, f"{m['hp']:.0f} / {m['max']:.0f}", hp, "e"))
+        return m["id"], cells, m["id"] in self.desk.selected
 
 
 class SitesCard(ListCard):
@@ -1062,6 +1133,7 @@ class SitesCard(ListCard):
         self.build_list()
 
     def chosen(self, key):
+        """Show it on the map."""
         b = next((b for b in self.desk.sites() if b["id"] == key), None)
         if b:
             self.desk.select(set(), site=key)
@@ -1072,9 +1144,12 @@ class SitesCard(ListCard):
         for b in sorted(self.desk.sites(), key=lambda b: (b["team"] != snap["team"], b["team"], b["site"])) if snap else ():
             base = b["site"] == "base"
             title = ("Headquarters" if b["main"] else "Outpost" if b["post"] else "Forward base") if base else b["name"]
+            who = intel.owner_name(b, snap)
+            if who != intel.side_name(b["team"], snap["sides"]) and who != "You":
+                title = f"{clip(title, 12)}, {who}"
             work = "Building" if not b["built"] else "Contested" if b.get("contested") else \
                 clip(b["next"], 14) if b.get("queue") else ""
-            rows.append((b["id"], ((18, title, side_colour(b["team"], snap["sides"], True), "w"),
+            rows.append((b["id"], ((18, title, unit_colour(b, snap, True), "w"),
                                    (190, f"{100 * b['hp'] / b['max']:.0f}%", TEXT, "e"),
                                    (270, f"{b['ammo']:.1f}" if base else "", MUTED, "e"), (350, work, ORANGE, "e")),
                          b["id"] == self.desk.site))
@@ -1082,14 +1157,13 @@ class SitesCard(ListCard):
 
 
 class GeneralCard(Card):
-    ICON, TITLE, HEIGHT = "foe", "Enemy general", 412
-    shown_side = 1
+    ICON, TITLE, HEIGHT = "foe", "Computer generals", 412
+    shown_one = None                 # (team, player)
     TRAITS = (("commit", "Commitment", 1.0), ("raid_appetite", "Raiding", 2.0), ("storm_appetite", "Storming", 2.0),
               ("dig_budget", "Digging in", 1.0), ("share_army", "Army spending", 1.0), ("withdraw_at", "Retreats at", 1.0))
 
     def build(self):
-        self.chips = [self.chip(206 + i * 76, 12, 70, "", lambda i=i: self.show(i + 1), height=26)
-                      for i in range(MOST_SIDES - 1)]
+        self.next = self.chip(242, 12, 112, "", self.step, height=26)
         self.who = self.label(18, 70, "", 16, TEXT, BOLD)
         self.money = self.label(354, 70, "", 13, MUTED, anchor="e")
         self.says = []
@@ -1097,7 +1171,7 @@ class GeneralCard(Card):
             self.label(18, 98 + i * 48, title, 11, DIM, BOLD)
             self.says.append(self.label(18, 106 + i * 48, "", 13, TEXT, anchor="nw", width=336))
         self.row(368, 28, ["Make timid", "Its own way", "Make ruthless"], [
-            lambda m=m: self.core.do("general", team=self.core.sides[self.shown_side], mood=m)
+            lambda m=m: self.mood(m)
             for m in ("timid", "normal", "ruthless")])
         self.bars = []
         for i, (_, title, _) in enumerate(self.TRAITS):
@@ -1107,22 +1181,30 @@ class GeneralCard(Card):
             self.bars.append((y, self.create_rectangle(0, 0, 0, 0, fill=NEUTRAL, outline=""),
                               self.label(354, y, "", 13, TEXT, MONO, "e")))
 
-    def show(self, i):
-        self.shown_side = self.desk.shown(self.shown_side)[i]
+    def all(self, snap):
+        """Enemies first: an ally's general is the last one you come to."""
+        found = (snap or {}).get("ai") or {}
+        return sorted(found, key=lambda k: (k[0] == snap["team"], k))
+
+    def step(self):
+        keys = self.all(self.core.snap)
+        if keys:
+            self.shown_one = keys[(keys.index(self.shown_one) + 1) % len(keys) if self.shown_one in keys else 0]
         self.refresh(self.core.snap)
 
+    def mood(self, mood):
+        if self.shown_one is None:
+            return self.core.toast("Start a battle first.", "warn")
+        self.core.do("general", team=self.shown_one[0], force=self.shown_one[1], mood=mood)
+
     def refresh(self, snap):
-        sides = self.core.sides
-        self.shown_side = min(self.shown_side, len(sides) - 1)
-        shown = self.desk.shown(self.shown_side)
-        for i, c in enumerate(self.chips):
-            c.show(len(sides) > 2 and i + 1 < len(shown))
-            if i + 1 < len(shown):
-                c.set(shown[i + 1] == self.shown_side, intel.side_name(sides[shown[i + 1]], sides))
-        ai = ((snap or {}).get("ai") or {}).get(sides[self.shown_side]) or {}
-        bots = (self.core.config or {}).get("bots") or []
-        self.put(self.who, text=" / ".join(t for t in (ai.get("title"), ai.get("kind")) if t)
-                 or (clip(bots[0].replace("_", " ").title(), 28) if bots else "No computer general"))
+        keys = self.all(snap)
+        if self.shown_one not in keys:
+            self.shown_one = keys[0] if keys else None
+        ai = snap["ai"][self.shown_one] if keys else {}
+        self.next.show(len(keys) > 1)
+        self.next.set(text=f"{ai.get('who', '')}  >")
+        self.put(self.who, text=" / ".join(t for t in (ai.get("title"), ai.get("kind")) if t) or "No computer general")
         self.put(self.money, text=f"earning {ai['income']:.1f}" if isinstance(ai.get("income"), float) else "")
         for item, key in zip(self.says, ("note", "why", "spend")):
             text = str(ai.get(key) or "—")
@@ -1288,13 +1370,13 @@ class OutlookCard(Card):
             return "The battle is over"
         best = max(sides, key=value.get)
         others = max((value[t] for t in sides if t != best), default=0.0)
-        lead = intel.side_name(best, sides)
+        lead = {"Team": "Your side"}.get(intel.side_name(best, sides), intel.side_name(best, sides))
         ahead = value[best] / others if others else 9.9
         text = "Armies are about even." if ahead < 1.15 else \
             f"{lead} {'have' if lead in ('You', 'Rebels') else 'has'} the stronger army, {min(ahead, 9.9):.1f} to 1."
         if ends:
             left, j = min(ends)
-            who = intel.side_name(sides[j], sides)
+            who = {"Team": "Your side"}.get(intel.side_name(sides[j], sides), intel.side_name(sides[j], sides))
             text += f" {who} run{'' if who in ('You', 'Rebels') else 's'} out of tickets first."
         return text
 
@@ -1318,7 +1400,7 @@ class SquadCard(ListCard):
         self.refresh(self.core.snap)
 
     def members(self, ident):
-        snap = self.core.snap
+        snap = self.core.snap if ident else None       # None: the line above a player's squads
         return [m for m in snap["men"] if m.get("squad") == ident and not m["dead"]] if snap else []
 
     def chosen(self, key):
@@ -1340,15 +1422,17 @@ class SquadCard(ListCard):
             if m["team"] == sides[self.side] and not m["dead"] and m.get("squad"):
                 groups.setdefault(m["squad"], []).append(m)
         rows = []
-        for n, (ident, men) in enumerate(groups.items(), 1):
-            q = snap["squads"].get(ident) or {}
-            hp = sum(min(100.0, m["hp"]) for m in men) / len(men)
-            rows.append((ident, ((18, f"No. {n}", TEXT, "w"), (96, str(len(men)), TEXT, "e"),
-                                 (112, clip(q.get("order", ""), 13), ORANGE if q.get("order") == "Assault" else MUTED, "w"),
-                                 (214, clip(q.get("plan", ""), 12), MUTED, "w"),
-                                 (350, f"{hp:.0f}%", GREEN if hp > 60 else ORANGE if hp > 25 else ERROR, "e")),
-                         bool(self.desk.selected) and {m["id"] for m in men} <= self.desk.selected))
-        self.put(self.note, text=f"{len(rows)} squads" if snap else "")
+        for heading, squads in self.by_owner(snap, list(groups.items()), lambda squad: squad[1][0]) if snap else ():
+            rows += heading
+            for n, (ident, men) in enumerate(squads, 1):
+                q = snap["squads"].get(ident) or {}
+                hp = sum(min(100.0, m["hp"]) for m in men) / len(men)
+                rows.append((ident, ((18, f"No. {n}", TEXT, "w"), (96, str(len(men)), TEXT, "e"),
+                                     (112, clip(q.get("order", ""), 13), ORANGE if q.get("order") == "Assault" else MUTED, "w"),
+                                     (214, clip(q.get("plan", ""), 12), MUTED, "w"),
+                                     (350, f"{hp:.0f}%", GREEN if hp > 60 else ORANGE if hp > 25 else ERROR, "e")),
+                             bool(self.desk.selected) and {m["id"] for m in men} <= self.desk.selected))
+        self.put(self.note, text=f"{len(groups)} squads" if snap else "")
         self.fill(rows)
 
 
@@ -1365,7 +1449,7 @@ class ArmyCard(ListCard):
         """Select your units of that type."""
         snap = self.core.snap
         ids = {m["id"] for m in snap["men"] + snap["hulls"] if (m["man"], m["kind"]) == key
-               and m["team"] == snap["team"] and not m["dead"]} if snap else set()
+               and intel.owned(m, snap) and not m["dead"]} if snap else set()
         if ids:
             self.desk.select(ids)
         else:
@@ -1449,7 +1533,7 @@ class AreaCard(Card):
         snap = self.core.snap
         if not snap:
             return self.core.toast("Start a battle first.", "warn")
-        ids = {m["id"] for m in snap["men"] + snap["hulls"] if m["team"] == snap["team"] and not m["dead"] and test(m)}
+        ids = {m["id"] for m in snap["men"] + snap["hulls"] if intel.owned(m, snap) and not m["dead"] and test(m)}
         self.desk.select(ids)
         self.core.toast(f"{len(ids)} selected" if ids else "None of yours fit that", "ok" if ids else "warn")
 
@@ -1582,7 +1666,7 @@ class ReportCard(Card):
 
 
 CARDS = (MapCard, BattleCard, SpawnCard, TroopSwitches, SelectionCard, HullSwitches, WarSwitches, OrdersCard,
-         ForcesCard, EconomyCard, FoeSwitches, TuningCard, OutlookCard, FeedCard, AreaCard, RosterCard, SitesCard,
+         ForcesCard, PlayersCard, EconomyCard, FoeSwitches, TuningCard, OutlookCard, FeedCard, AreaCard, RosterCard, SitesCard,
          ChartCard, SquadCard, ArmyCard, GeneralCard, LaunchCard, LinkCard, GameCard, HotkeyCard, PresetCard,
          AlertCard, ReportCard)
 
@@ -1877,7 +1961,7 @@ def write_report(core, snap):
           [[round(s["sim"])] + [round(v, 1) if v is not None else "" for k in keys
                                 for v in (s.get(k) or [""] * len(names))] for s in list(core.history.samples)])
     table("roster.csv", ("side", "name", "type", "rank", "kills", "vehicles destroyed", "hp", "alive"),
-          [(intel.side_name(m["team"], snap["sides"]), m["name"],
+          [(intel.owner_name(m, snap), m["name"],
             intel.name(intel.SOLDIERS if m["man"] else intel.VEHICLES, m["kind"]),
             intel.name(intel.RANKS, m.get("rank"), "") if m["man"] else "", m.get("kills", ""), m.get("wrecks", ""),
             round(m["hp"]), "no" if m["dead"] else "yes") for m in snap["men"] + snap["hulls"]])

@@ -6,9 +6,10 @@ something about raise Refused with the reason.
 """
 import math
 import struct
+import time
 
 from defilade_bridge import BridgeError, Obj, Vec3
-from defilade_intel import FACILITIES, RANKS, SOLDIERS, VEHICLES, VSIZE, side_name, view
+from defilade_intel import BOTS, FACILITIES, RANKS, SOLDIERS, VEHICLES, VSIZE, funds, owned, purses, side_name, view
 
 # ---- catalogue ------------------------------------------------------------------------------
 # A spawn item: (label, action, argument, spacing between units in metres)
@@ -42,8 +43,6 @@ BLASTS = {"small": (4.0, 10.0, 260.0, 120.0, 1.0), "large": (9.0, 24.0, 900.0, 7
 # kill radius, reach (metres), damage to men, damage to armour, size of the picture
 MAX_SPAWN = 40
 LAYOUTS = {(2, 1): "1v1", (2, 2): "2v2", (2, 3): "3v3", (3, 1): "1v1v1", (3, 2): "2v2v2", (6, 1): "six-way battle"}
-BOTS = (("Echelon", "experimental_frontal"), ("Spearhead", "experimental_v2"), ("Dem", "experimental_dem"),
-        ("Player 1", "experimental_player1"), ("Experimental", "experimental"))
 MOODS = {
     "normal": {},
     "timid": {"commit": 0.05, "raid_appetite": 0.0, "storm_appetite": 0.0, "assault_max": 0, "press_on": 0.1,
@@ -102,14 +101,16 @@ class Actions:
         if isinstance(team, (list, tuple)):
             return "every enemy" if len(team) > 1 else self.side(team[0])
         who = side_name(team, self.core.sides)
-        return {"You": "your side", "Enemy": "the enemy", "Rebels": "the Rebels"}.get(who, who)
+        return {"You": "your side", "Team": "your side", "Enemy": "the enemy", "Rebels": "the Rebels"}.get(who, who)
 
     def pick(self, key, team=None, ids=None, dead=False):
-        """Units (Inst) from the latest snapshot that still exist."""
-        out = []
+        """Units (Inst) from the latest snapshot that still exist. Your side means your own units, not an
+        ally's; units picked by hand (ids) are taken as they are."""
+        out, snap = [], self.core.snap
         teams = team if team is None or isinstance(team, (list, tuple)) else (team,)
-        for m in self.core.snap[key] if self.core.snap else ():
-            if (teams is None or m["team"] in teams) and (ids is None or m["id"] in ids) \
+        for m in snap[key] if snap else ():
+            if (teams is None or m["team"] in teams and (m["team"] != snap["team"] or owned(m, snap))) \
+                    and (ids is None or m["id"] in ids) \
                     and (dead or not m["dead"]):
                 o = self.wk.inst(m["id"])
                 if o and "hp" in o.idx:
@@ -211,21 +212,29 @@ class Actions:
         return self.wk.inst(self.wk.obj_of(d)) if d and n else None
 
     def _raise(self, ref):
+        """Complete a building that was just laid out. 1 if there is one."""
         o = self.wk.inst(ref.ptr) if ref else None
         if not o:
             return 0
-        self.call(o, "_raise", False)
+        if "finish_now" in self.core.bridge().functions(o.scr):       # towers and tank pits
+            self.call(o, "finish_now")
+        else:
+            self.call(o, "_raise", False)
         return 1
+
+    def _put_works(self, method, spots, team):
+        out = self.batch([(self.game, method, self.at(x, z), team) for x, z in spots])
+        return sum(self._raise(ref) for ref, error in out if error is None)
 
     def _put_nest(self, _, spots, team, to):
         return self._count(self.batch([(self.game, "build_mg_nest", self.at(x, z), team,
                                         self._toward(x, z, team)) for x, z in spots]))
 
     def _put_tower(self, _, spots, team, to):
-        return self._count(self.batch([(self.game, "build_tower", self.at(x, z), team) for x, z in spots]))
+        return self._put_works("build_tower", spots, team)
 
     def _put_pit(self, _, spots, team, to):
-        return self._count(self.batch([(self.game, "build_tank_pit", self.at(x, z), team) for x, z in spots]))
+        return self._put_works("build_tank_pit", spots, team)
 
     def _put_crate(self, _, spots, team, to):
         return self._count(self.batch([(self.game, "put_crate", team, self.at(x, z), 0.0) for x, z in spots]))
@@ -504,12 +513,11 @@ class Actions:
         self.batch(calls)
         return f"{some(len(calls), 'soldier')} promoted to {RANKS[top]}"
 
-    def general(self, team, mood):
+    def general(self, team, mood, force=0):
         """Change how a computer general plays. "normal" puts its own character back."""
-        ai = view(self.wk, self.wk.obj_var(self.game, "rts_commander"))
-        who = (ai.any("generals") or {}).get(team) if ai else None
-        o = self.wk.inst(who.ptr) if who else None
-        if not o:
+        ai = self.core.snap["ai"].get((team, force)) or {}
+        o = self.wk.inst(ai["id"]) if ai.get("id") else None
+        if not o or "commit" not in o.idx:
             raise Refused("That side has no computer general.")
         own = self.core.moods.setdefault(o.obj, {})
         for key in {k for m in MOODS.values() for k in m}:
@@ -517,7 +525,7 @@ class Actions:
             if now is not None:
                 own.setdefault(key, now)
                 self._set(o, key, MOODS[mood].get(key, own[key]))
-        return f"The general of {self.side(team)} now plays {mood}"
+        return f"{ai['title'] or 'The general'} ({ai['who'].lower()}) now plays {mood}"
 
     def stop(self, ids):
         cars, men = self.pick("hulls", None, ids), self.pick("men", None, ids)
@@ -542,6 +550,8 @@ class Actions:
         o = self._site(ident)
         if "ammo_train_t" in o.idx:
             self.call(o, "change_team", team)
+            if team == self.core.team:           # yours, not an ally's
+                self._set(o, "force", self.core.sides.force)
             return f"Base now belongs to {self.side(team)}"
         raise Refused("Only bases can change hands; their buildings follow.")
 
@@ -561,7 +571,8 @@ class Actions:
         return "Building repaired and stocked"
 
     def bases_fill(self, team):
-        mine = [b for b in self.core.snap["bases"] + self.core.snap["sheds"] if b["team"] == team]
+        snap = self.core.snap
+        mine = [b for b in snap["bases"] + snap["sheds"] if b["team"] == team and (team != snap["team"] or owned(b, snap))]
         for b in mine:
             o = self.wk.inst(b["id"])
             if o:
@@ -609,13 +620,20 @@ class Actions:
             self.tickets(t, 0)
         return f"{self.side(team).capitalize()} ran out of tickets"
 
-    def credit(self, res, team, amount):
-        slot = self.wk.team_slot(self.supply(), res, team)
-        if not slot:
+    def credit(self, res, team, amount, force=None):
+        """To you on your own side, to every player of another side, or to the one player `force`."""
+        sides, sn = self.core.sides, self.supply()
+        if force is not None:
+            slots = purses(self.wk, sn, res, team)[force:force + 1]
+        else:
+            slots = funds(self.wk, sn, res, team, sides)
+        if not any(slots):
             raise Refused(f"This battle has no {res}.")
-        now = struct.unpack("<d", self.wk.p.read(slot, 8))[0]
-        self.wk.p.write(slot, struct.pack("<d", max(0.0, now + amount)))
-        return f"{amount:+,g} {res} for {self.side(team)}"
+        for slot in slots:
+            self.wk.p.write(slot, struct.pack("<d", max(0.0, (self.wk.p.d(slot) or 0.0) + amount)))
+        who = next((p["who"] for p in self.core.snap["players"] if (p["team"], p["force"]) == (team, force)), None)
+        who = {"You": "you", None: "you" if team == sides[0] else self.side(team)}.get(who, who)
+        return f"{amount:+,g} {res} for {who}{', each player' if len(slots) > 1 else ''}"
 
     def stock(self, what, team, count=1):
         sn = self.supply()
@@ -663,11 +681,14 @@ class Actions:
             br.call(page, "step_layout")
         else:
             raise Refused("The game doesn't offer that number of sides.")
-        for seat in wk.statics(page.ptr, 2).get("bots") or {}:
-            for _ in range(8):
-                if general is None or wk.statics(page.ptr, 2)["bots"].get(seat) == general:
-                    break
-                br.call(page, "step_seat", seat)
+        # The page only fills the first seat of each enemy side. Yours is w1; allies get the game's default.
+        bots = lambda: wk.statics(page.ptr, 2).get("bots") or {}
+        for side in sorted({seat[0] for seat in bots()} | {"w"}):
+            for seat in (f"{side}{i + 1}" for i in range(seats[1])):
+                for _ in range(8 if seat != "w1" else 0):
+                    if bots().get(seat) and (general in (None, bots()[seat]) or side == "w"):
+                        break
+                    br.call(page, "step_seat", seat)
         for key, value in (("map_idx", field), ("faction_idx", faction), ("enemy_idx", enemy),
                            ("rts_tickets", tickets), ("ai_supply", supply), ("fog_idx", int(fog))):
             self._set(menu, key, value)
@@ -707,7 +728,37 @@ class Actions:
             br.call(solo, "hold_for", Obj(game.obj, wk.p.q(game.obj + 0x50)), on)
         else:
             br.call(link.tree(), "set", "paused", on)
-        return "Battle paused" if on else "Battle resumed"
+        if on:
+            return "Battle paused"
+        closed = self._let_go(link, solo)
+        running = self.core.link.walker
+        for _ in range(30):                        # the server follows the window a moment later
+            if not running.paused() and not wk.paused():
+                return "Battle resumed" + (f", closed {' and '.join(closed)}" if closed else "")
+            time.sleep(0.05)
+        raise Refused("The game is still holding the battle. Look for an open window or message in the game.")
+
+    def _let_go(self, link, solo):
+        """Put away whatever of the game's own is stopping the battle. Returns what that was."""
+        br, wk, game, closed = link.bridge(), link.walker, link.game, []
+        menu = wk.obj_var(game, "pause_menu")
+        if menu and wk.get_bool(menu, "is_open"):
+            br.call(menu, "close")
+            closed.append("the pause menu")
+        for o in map(wk.inst, wk.children(game.obj)):
+            if o and wk.script_path(o) == "res://scripts/modes/tactical_pause.gd" and wk.get_bool(o, "held"):
+                br.call(o, "hold", False)
+                closed.append("the tactical pause")
+        split = wk.constant(wk.obj_var(game, "net_game").scr, "SOLO_SPLIT") if solo else None
+        table = (wk.statics(split.ptr, 1).get("_held_by") or {}) if split else {}
+        for who in [br.call(weak, "get_ref") for weak in table.values() if weak]:     # everyone else who asked for it
+            o = wk.inst(who.ptr) if who else None
+            if o and (wk.script_path(o) or "").endswith("/report_guide.gd"):
+                br.batch([(o, "put_away")])
+                closed.append("the game's guide")
+            if who:
+                br.call(solo, "hold_for", who, False)
+        return closed
 
     # ---- the game window: camera, fog, settings
     def camera(self, at):

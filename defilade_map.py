@@ -11,6 +11,7 @@ from defilade_ui import (BACKGROUND, BOLD, DIM, EDGE, FIELD, GREEN, MONO, MUTED,
 MARKS = ("#3d9fd6", "#e0626b", "#c2931f", "#a07bd0", "#4aa886", "#c27a4e")
 INKS = ("#77cfff", "#ff858b", "#f0c66a", "#c9aef0", "#86dcbc", "#e8a981")      # the same sides in text
 NEUTRAL = "#9aa8bd"
+ALLY = ("#a9d3e8", "#cdeaf8")                              # the other players on your side: mark, text
 GROUND = {1: (30, 31, 38), 2: (22, 34, 33), 3: (34, 41, 52)}
 OUTSIDE, GRID = (16, 21, 30), (40, 49, 64)
 TUNNEL = (104, 84, 150)
@@ -25,6 +26,13 @@ def side_colour(team, sides, text=False):
     if team not in sides:
         return NEUTRAL
     return (INKS if text else MARKS)[min(sides.index(team), len(MARKS) - 1)]
+
+
+def unit_colour(m, snap, text=False):
+    """Colour of a unit or building: its side's, or the paler blue of an ally's."""
+    if m["team"] == snap["team"] and not intel.owned(m, snap):
+        return ALLY[text]
+    return side_colour(m["team"], snap["sides"], text)
 
 
 class MapView(Surface):
@@ -274,7 +282,7 @@ class MapView(Surface):
             x, y = self.to_screen(b["x"], b["z"])
             if not inside(x, y, 30):
                 continue
-            colour, base = side_colour(b["team"], sides), b["site"] == "base"
+            colour, base = unit_colour(b, snap), b["site"] == "base"
             r = 9 if base else 7
             chosen = desk.site == b["id"]
             self.create_rectangle(x - r, y - r, x + r, y + r, fill=colour if b["built"] else FIELD,
@@ -331,7 +339,7 @@ class MapView(Surface):
             if not inside(x, y):
                 continue
             chosen = m["id"] in desk.selected
-            colour = side_colour(m["team"], sides)
+            colour = unit_colour(m, snap)
             if show["orders"] and chosen and m.get("to"):
                 tx, ty = self.to_screen(m["to"][0], m["to"][2])
                 self.create_line(x, y, tx, ty, fill=ORANGE, dash=(4, 3), arrow="last", tags="dyn")
@@ -557,9 +565,15 @@ class MapView(Surface):
 def describe(hit, snap):
     """Tooltip lines for something on the map."""
     what, m = hit
-    side = intel.whose(m["team"], snap["sides"]).replace("Your", "Yours") if m["team"] >= 0 else "Neutral"
     if what == "flag":
-        return [f"Flag {m['letter']}  {m['name']}", side]
+        side = {"You": "Yours", "Team": "Your side's"}.get(intel.side_name(m["team"], snap["sides"]))
+        return [f"Flag {m['letter']}  {m['name']}",
+                "Neutral" if m["team"] < 0 else side or intel.whose(m["team"], snap["sides"])]
+    who = intel.owner(m, snap)
+    side = "Neutral" if m["team"] < 0 else {"You": "Yours", "Team": "Your side's"}.get(
+        intel.owner_name(m, snap), intel.possessive(intel.owner_name(m, snap)))
+    if who and who["general"] and len(snap["players"]) > 2:
+        side += f" ({who['general']})"
     if what == "site":
         base = m["site"] == "base"
         title = ("Headquarters" if m["main"] else "Outpost" if m["post"] else "Forward base") if base else m["name"]

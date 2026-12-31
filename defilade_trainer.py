@@ -91,6 +91,7 @@ FLAGS = ["god_soldiers", "ammo_soldiers", "god_vehicles", "ammo_vehicles",
 MORE_FLAGS = [
     "steady", "no_jam", "no_breakdown", "fast_guns", "auto_service",            # own units
     "god_bases", "fast_build", "fast_train", "free_strikes", "hold_flags", "lock_tickets",
+    "free_drones", "drone_view",                                                # drones you fly yourself
     "drain_supply", "drain_manpower", "foe_dry", "foe_pinned", "foe_fragile",   # enemy
     "no_fog"]
 TUNING = ("run", "drive", "damage", "rate", "reload", "aim", "sight")   # multipliers, 1 = normal
@@ -329,6 +330,10 @@ class Proc:
     def q(self, addr):
         b = self.read(addr, 8)
         return int.from_bytes(b, "little") if b else None
+
+    def d(self, addr):
+        b = self.read(addr, 8)
+        return struct.unpack("<d", b)[0] if b else None
 
     def i32(self, addr):
         b = self.read(addr, 4)
@@ -672,6 +677,26 @@ class Walker:
         v = d + team * VSIZE
         return v + 8 if self.variant(v)[0] == T_FLOAT else None
 
+    def purse_slots(self, sn, name, team):
+        """The same, one address for each player of the team. Players who share a side have a purse
+        each; supply[team] and manpower[team] are then only totals that the game works out again."""
+        t, raw = self.variant(self.var(sn, {"supply": "fsupply", "manpower": "fmen"}[name]))
+        q = struct.unpack_from("<Q", raw)[0] if t == 27 else 0
+        e = self.p.q(q + 0x20) if ptr(q) else 0
+        for _ in range(16):
+            node = self.p.read(e, 0x40) if ptr(e) else None
+            if not node:
+                break
+            e, kt, key, vt, ap = struct.unpack_from("<Q8xI4xq8xI4xQ", node)
+            if (kt, key, vt) == (T_INT, team, T_ARRAY):
+                d = self.p.q(ap + 0x10)
+                n = self.p.q(d - 0x10) if ptr(d) else 0
+                slots = [d + i * VSIZE for i in range(n if n and n <= 16 else 0)]
+                if slots and all(self.variant(v)[0] == T_FLOAT for v in slots):
+                    return [v + 8 for v in slots]
+        slot = self.team_slot(sn, name, team)
+        return [slot] if slot else []
+
 
 # ============================================================================ trainer core
 class Link:
@@ -740,6 +765,7 @@ class Core(threading.Thread):
     def __init__(self, pid=None):
         super().__init__(daemon=True)
         from defilade_actions import Actions
+        from defilade_drone import Flight
         from defilade_intel import History, Sides
         self.want_pid = pid
         self.flags = {k: False for k in FLAGS + MORE_FLAGS}
@@ -754,6 +780,7 @@ class Core(threading.Thread):
         self.status_lock = threading.Lock()
         self.status = {"text": "Starting...", "battle": False, "state": "off"}
         self.actions, self.history = Actions(self), History()
+        self.flight = Flight(self)
         self.link = self.window = None       # simulation; game window when that's another process
         self.state, self.info = "off", {}
         self.sides = Sides([0, 1])                # your team first, then every enemy team
@@ -776,6 +803,7 @@ class Core(threading.Thread):
         self.ammo_floor = {}                 # highest ammo seen, for stores with no _max field
         self.tune_now, self.flags_now = dict(self.tune), dict(self.flags)    # as of the last pass
         self.moods = {}                      # general's object -> {trait: original value}
+        self.jobs_known = {}                 # building work that isn't yours, see intel.own_jobs
         self.fog_off = False
         self.keys_down = {}
         self.resolved = {}   # (exe path, size, mtime) -> rva
@@ -915,11 +943,13 @@ class Core(threading.Thread):
 
     def leave_match(self):
         """Forget everything that belonged to one battle."""
+        self.flight.release()
         self.base_hp.clear()
         self.belt.clear()
         self.ammo_floor.clear()
         self.tuned.clear()
         self.moods.clear()
+        self.jobs_known.clear()
         self.snap = self.terrain = self.config = self.works = self.heat = None
         self.waves.clear()
         self.camera_at = self.follow = self.match_key = self.rate = self._rate_at = None
@@ -958,6 +988,8 @@ class Core(threading.Thread):
                     except Exception as e:
                         self.set_status(text=f"Error: {e}", battle=False, state="error")
                     prev = self.flags_now
+                if self.flags["fast_build"] and self.state in ACTIVE and self.snap:
+                    self.finish_sites()
             self.stop.wait(KEY_POLL)
         self.shutdown(prev)
 
@@ -975,6 +1007,7 @@ class Core(threading.Thread):
                 self.tick(prev)
             except Exception:
                 pass
+            self.flight.release()
         for link in (self.window, self.link):
             if link:
                 link.close()
@@ -1078,10 +1111,7 @@ class Core(threading.Thread):
             self.works = intel.Works(wk, game)
             self.heat = intel.ai_heat(wk, game, self.rivals()) if self.want_heat else None
 
-        def val(a):
-            b = a and wk.p.read(a, 8)
-            return struct.unpack("<d", b)[0] if b else None
-
+        val = lambda a: wk.p.d(a) if a else None
         men, cars = intel.strength(self.snap, "men")[0], intel.strength(self.snap, "hulls")[0]
         self.set_status(text=f"{title}: team {self.team}, {men} soldiers, {cars} vehicles alive\n{self.how}",
                         battle=active, team=self.team, soldiers=men, vehicles=cars,
@@ -1089,21 +1119,28 @@ class Core(threading.Thread):
                         **{f"{r}_foe": [val(a) for a in found] for r, found in foes.items()})
 
     def resources(self, wk, game, active):
+        """Addresses of your own supply and manpower, and of every enemy player's."""
+        import defilade_intel as intel
         f = self.flags
         sn = wk.obj_var(game, "supply")
         own, foes = {}, {}
+        slots = lambda res, team: intel.funds(wk, sn, res, team, self.sides) if sn else []
         for res in ("supply", "manpower"):
-            own[res] = sn and wk.team_slot(sn, res, self.team)
-            found = [sn and wk.team_slot(sn, res, t) for t in self.rivals()]
-            foes[res] = [a for a in found if a]
+            own[res] = intel.own_purse(wk, sn, res, self.sides) if sn else None
+            foes[res] = [a for t in self.rivals() for a in intel.purses(wk, sn, res, t)] if sn else []
         if not active:
             return own, foes
+        shown = own, foes
+        own = {res: next(iter(slots(res, self.team)), None) for res in own}              # what is written to
+        foes = {res: [a for t in self.rivals() for a in slots(res, t)] for res in foes}
         while not self.pending.empty():
-            res, side, value = self.pending.get()      # side: "own", "foe" or a team number
-            if side == "own":
-                where = [own[res]]
+            res, side, value = self.pending.get()      # side: "own", "foe", a team or (team, player)
+            if side in ("own", "foe"):
+                where = [own[res]] if side == "own" else foes[res]
+            elif isinstance(side, tuple):
+                where = intel.purses(wk, sn, res, side[0])[side[1]:side[1] + 1] if sn else []
             else:
-                where = foes[res] if side == "foe" else [sn and wk.team_slot(sn, res, side)]
+                where = slots(res, side)
             for a in where:
                 if a:
                     wk.p.write(a, struct.pack("<d", float(value)))
@@ -1113,7 +1150,7 @@ class Core(threading.Thread):
             if f["drain_" + res]:
                 for a in foes[res]:
                     wk.p.write(a, bytes(8))
-        return own, foes
+        return shown
 
     def run_jobs(self):
         while not self.jobs.empty():
@@ -1137,7 +1174,7 @@ class Core(threading.Thread):
         # values to put back are only forgotten once a whole pass has run at 1.
         tune = self.tune_now = dict(self.tune)
         tuned = bool(self.tuned) or any(x != 1.0 for x in tune.values())
-        for s in wk.units(game, "soldiers", self.team):
+        for s in self.own_units(wk, game, "soldiers"):
             if f["god_soldiers"]:
                 self.revive(s)
                 if wk.get_bool(s, "downed") is False:
@@ -1153,7 +1190,7 @@ class Core(threading.Thread):
                 self.put(s, "jam_state", 0)
             if tuned:
                 self.tune_soldier(s, "own")
-        for s in wk.units(game, "vehicles", self.team):
+        for s in self.own_units(wk, game, "vehicles"):
             if f["god_vehicles"]:
                 self.boost_hp(s, None)
             elif prev.get("god_vehicles"):
@@ -1197,9 +1234,28 @@ class Core(threading.Thread):
                     self.scale(s, "mobility", tune["foe", "drive"])
         if tuned and all(x == 1.0 for x in tune.values()):
             self.tuned.clear()               # every value above was just put back
+        self.flight.hold(f["free_drones"], f["drone_view"])
+
+    def own_units(self, wk, game, key):
+        """Your units still alive, without those of an ally: units carry their player's number."""
+        return [s for s in wk.units(game, key, self.team)
+                if wk.get_num(s, "force")[0] in (None, -1, self.sides.force)]
+
+    def finish_sites(self):
+        """Finish what you just placed: does all the work of each job at once, the way a digger does it.
+        Reading the jobs takes a fraction of a millisecond, so this runs far more often than a pass."""
+        import defilade_intel as intel
+        from defilade_bridge import Vec2i
+        try:
+            trench = self.walker.obj_var(self.game, "trench")
+            cells = intel.own_jobs(self.walker, trench, self.sides, self.jobs_known) if trench else []
+            self.actions.batch([(trench, "machine_work", Vec2i(*c), 1e6) for c in cells if isinstance(c, tuple)])
+        except Exception:
+            pass                             # the game is just loading or closing; jobs are still there next time
 
     def slow_cheats(self, wk, now):
         """Switches that act on buildings, stocks and the game window, twice a second."""
+        import defilade_intel as intel
         f, snap, team = self.flags, self.snap, self.team
         if self.follow:
             unit = next((m for m in snap["men"] + snap["hulls"] if m["id"] == self.follow), None)
@@ -1222,7 +1278,7 @@ class Core(threading.Thread):
             if f["auto_service"]:
                 self.quiet("service", team=team)
         for b in snap["bases"] + snap["sheds"]:
-            o = wk.inst(b["id"]) if b["team"] == team else None
+            o = wk.inst(b["id"]) if b["team"] == team and intel.owned(b, snap) else None
             if not o:
                 continue
             if f["god_bases"]:
@@ -1244,7 +1300,7 @@ class Core(threading.Thread):
                 if counts[0] < 1:
                     self.quiet("stock", what=what, team=team)
         if f["no_breakdown"]:
-            broken = {m["id"] for m in snap["hulls"] if m["team"] == team and not m["dead"] and m["tracks"]}
+            broken = {m["id"] for m in snap["hulls"] if intel.owned(m, snap) and not m["dead"] and m["tracks"]}
             if broken:
                 self.quiet("repair", ids=broken)
 
@@ -1311,17 +1367,21 @@ class Core(threading.Thread):
 
     # ---- cheats (ported from Defilade_Demo.CT)
     def boost_hp(self, s, full):
+        """The HP to go back to is taken once, before the first boost: later on, HP below BOOST only
+        means the unit has been hit since the last pass."""
         hp, v, t = self.walker.get_num(s, "hp")
         if hp is not None and hp < BOOST:
-            self.base_hp[s.obj] = max(self.base_hp.get(s.obj, 0), full if full is not None else hp, hp)
+            oid = self.walker.p.q(s.obj + OBJ_ID)          # memory of a dead unit is used again
+            if self.base_hp.get(s.obj, (None,))[0] != oid:
+                self.base_hp[s.obj] = oid, max(full or 0, hp)
             self.walker.set_num(v, t, BOOST)
 
     def restore_hp(self, s, full):
         hp, v, t = self.walker.get_num(s, "hp")
-        if hp is None or hp <= (full or 0):
-            return
-        base = self.base_hp.get(s.obj, full)
-        if base is not None and hp > base:
+        oid, base = self.base_hp.pop(s.obj, (None, full))
+        if oid not in (None, self.walker.p.q(s.obj + OBJ_ID)):
+            base = full
+        if hp is not None and base is not None and hp > base:
             self.walker.set_num(v, t, base)
 
     def revive(self, s):
