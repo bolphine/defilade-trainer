@@ -36,6 +36,8 @@ Needs:  Windows, 64-bit Python 3.9+, numpy
 Files:  defilade_trainer.py   processes, memory access, the switches and the trainer thread
         defilade_intel.py     what is going on: exact game state, battle snapshots, map, events
         defilade_actions.py   everything that is done by calling the game's own functions
+        defilade_aim.py       placing things by clicking in the game's own window
+        defilade_plans.py     templates: whole bases and defences laid out by one click
         defilade_bridge.py    how those calls are made
         defilade_ui.py        window, full and compact views
         defilade_command.py   command view; defilade_map.py is its map
@@ -710,7 +712,8 @@ class Link:
         self.proc = Proc(pid)
         self.walker = Walker(self.proc, mod[0] + rva)
         self.game = None
-        self._bridge = self._engine = None
+        self._bridge, self._singletons = None, {}
+        self.script = None                   # runs lines of the game's script language, see defilade_plans
         self.next_find = 0.0
 
     def refresh(self):
@@ -736,21 +739,24 @@ class Link:
         return Ref(st, self.proc.q(st + OBJ_ID))
 
     def engine(self):
-        """Godot's Engine singleton, from the script language's table of globals."""
-        if self._engine is None:
+        return self.singleton("Engine")
+
+    def singleton(self, wanted):
+        """One of Godot's singletons, from the script language's table of globals."""
+        if wanted not in self._singletons:
             p = self.proc
             vtable = p.q(p.q(self.game.obj + OBJ_SI))
             fn = p.q(vtable + 23 * 8)                          # ScriptInstance::get_language
             lang = p.q(fn + 7 + p.i32(fn + 3))
             for name, _, v in self.walker._hashmap(lang + 0x110, 8):
-                if name == "Engine":
+                if name == wanted:
                     raw = p.read(p.q(lang + 0xE8) + int.from_bytes(v[:4], "little") * VSIZE, VSIZE)
                     oid, obj = struct.unpack_from("<QQ", raw, 8)
-                    self._engine = Ref(obj, oid)
+                    self._singletons[wanted] = Ref(obj, oid)
                     break
             else:
-                raise LookupError("Engine not found")
-        return self._engine
+                raise LookupError(f"{wanted} not found")
+        return self._singletons[wanted]
 
     def close(self):
         if self.proc.alive() and self._bridge:
@@ -765,6 +771,7 @@ class Core(threading.Thread):
     def __init__(self, pid=None):
         super().__init__(daemon=True)
         from defilade_actions import Actions
+        from defilade_aim import Aim
         from defilade_drone import Flight
         from defilade_intel import History, Sides
         self.want_pid = pid
@@ -781,6 +788,7 @@ class Core(threading.Thread):
         self.status = {"text": "Starting...", "battle": False, "state": "off"}
         self.actions, self.history = Actions(self), History()
         self.flight = Flight(self)
+        self.aim = Aim(self)                 # placing things by clicking in the game window
         self.link = self.window = None       # simulation; game window when that's another process
         self.state, self.info = "off", {}
         self.sides = Sides([0, 1])                # your team first, then every enemy team
@@ -790,6 +798,8 @@ class Core(threading.Thread):
         self.want_heat = False
         self.last_spawn = None               # what spawn_at_camera repeats
         self.waves = []                      # spawns that repeat, see Actions.wave
+        self.plans = []                      # templates being built, see defilade_plans
+        self.plan_troops = True              # templates come with their garrison
         self.next_service = 0.0
         self.alert_sound, self.alert_pause = True, False     # what a warning does besides appearing
         self.states = deque(maxlen=40)       # (wall clock time, state) each time it changed
@@ -831,6 +841,12 @@ class Core(threading.Thread):
 
     def engine(self):
         return self.link.engine()
+
+    def script(self):
+        from defilade_plans import Script
+        if self.link.script is None:
+            self.link.script = Script(self.link)
+        return self.link.script
 
     def solo_node(self, link):
         """The game's SoloSplit node, which owns the window's connection to the local server."""
@@ -943,6 +959,8 @@ class Core(threading.Thread):
 
     def leave_match(self):
         """Forget everything that belonged to one battle."""
+        self.aim.disarm()
+        self.aim.pump()
         self.flight.release()
         self.base_hp.clear()
         self.belt.clear()
@@ -952,6 +970,7 @@ class Core(threading.Thread):
         self.jobs_known.clear()
         self.snap = self.terrain = self.config = self.works = self.heat = None
         self.waves.clear()
+        self.plans.clear()
         self.camera_at = self.follow = self.match_key = self.rate = self._rate_at = None
         self.time_scale, self.fog_off = 1.0, False
         self.history.reset()
@@ -990,6 +1009,8 @@ class Core(threading.Thread):
                     prev = self.flags_now
                 if self.flags["fast_build"] and self.state in ACTIVE and self.snap:
                     self.finish_sites()
+                if self.state in ACTIVE:
+                    self.aim.pump()
             self.stop.wait(KEY_POLL)
         self.shutdown(prev)
 
@@ -1007,6 +1028,8 @@ class Core(threading.Thread):
                 self.tick(prev)
             except Exception:
                 pass
+            self.aim.disarm()
+            self.aim.pump()
             self.flight.release()
         for link in (self.window, self.link):
             if link:
@@ -1101,6 +1124,7 @@ class Core(threading.Thread):
         if active:
             self.cheats(wk, game, prev)
             self.run_jobs()
+            self.build_plans()
             self.slow_cheats(wk, now)
         else:
             self.drain("The battle is over.", LEAVE_COMMANDS)
@@ -1155,6 +1179,23 @@ class Core(threading.Thread):
     def run_jobs(self):
         while not self.jobs.empty():
             self.run_job(*self.jobs.get())
+
+    def build_plans(self):
+        """Take every template that is being built a few steps further."""
+        from defilade_actions import Refused
+        for site in list(self.plans):
+            try:
+                start = time.perf_counter()
+                while time.perf_counter() - start < 0.05:
+                    next(site.steps)
+                continue
+            except StopIteration:
+                self.toast(site.report(), "warn" if site.missed or site.undone else "ok")
+            except Refused as e:
+                self.toast(str(e), "warn")
+            except Exception as e:
+                self.toast(f"{site.name} stopped: {e}", "error")
+            self.plans.remove(site)
 
     def run_job(self, command, args):
         from defilade_actions import Refused

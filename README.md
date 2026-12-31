@@ -7,7 +7,8 @@ A trainer and live command panel for single-player and AI skirmish battles in **
 ## Features
 
 - **Live map** with units, bases, flags, trenches, mines, supply drops, losses and every squad's orders. Zoom, box-select, and double-click to move the game camera.
-- **Spawn menu** with 77 items: infantry, squads, vehicles, aircraft, buildings, defences, paratroopers and strikes. Place them by clicking the map, once or in repeating waves.
+- **Spawn menu** with 77 items: infantry, squads, vehicles, aircraft, buildings, defences, paratroopers and strikes. Place them by clicking in the game itself or on the trainer's map, once or in repeating waves.
+- **Templates**: one click lays out a whole position for free - a fortress base with every building, defences around a base, a bridge defence, a flag strongpoint, a defence line or an artillery park - with trenches, guns, bunkers, wire, tank traps, mines, dug-in tanks and a garrison. Everything goes only where the game allows it, and roads and gates stay open.
 - **25 switches**, including god mode, infinite ammo, locked resources, instant building and training, one-hit kills and reveal map.
 - **Drones you fly yourself**: endless stock and battery, no range limit, and a clear picture instead of video noise.
 - **Team battles**: every player is listed with their own supply, manpower and general. Switches and commands for your side act on your own units only, not on an ally's.

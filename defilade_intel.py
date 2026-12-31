@@ -670,16 +670,8 @@ class Terrain:
                 if isinstance(r, tuple) and len(r) == 4:
                     self.buildings.append(r)
         self.boxes = self._boxes(wk, ar_o)
-        self.roads = np.zeros((0, 4), np.float32)
         sn_o = g.obj("supply")
-        if sn_o:
-            pts = wk.packed(wk.var(sn_o, "_rg_pts"))
-            adj = wk.array(sn_o, "_rg_adj")
-            if pts and len(pts) % 8 == 0 and adj[0]:
-                xz = np.frombuffer(pts, "<f4").reshape(-1, 2)
-                pairs = self._edges(wk, adj, len(xz))
-                if len(pairs):
-                    self.roads = np.hstack([xz[pairs[:, 0]], xz[pairs[:, 1]]])
+        self.roads = roads(wk, sn_o) if sn_o else np.zeros((0, 4), np.float32)
         self.gates = [v for v in (sn_o and view(wk, sn_o).any("gates") or []) if isinstance(v, tuple)]
 
     @staticmethod
@@ -714,24 +706,37 @@ class Terrain:
                             size[1] > 1.6))
         return out
 
-    @staticmethod
-    def _edges(wk, adj, limit):
-        import numpy as np
-        d, n = adj
-        raw = wk.p.read(d, n * VSIZE)
-        pairs = set()
-        for i in range(n if raw else 0):
-            t, ap = struct.unpack_from("<QQ", raw, i * VSIZE)
-            if t & 0xFFFFFFFF == 28:
-                data = wk.p.q(ap + 0x10)
-                m = wk.p.q(data - 0x10) if data and data > 0x10000 else 0
-                cells = wk.p.read(data, m * VSIZE) if m and m < 64 else None
-                for k in range(m if cells else 0):
-                    link = wk.decode(cells[k * VSIZE:(k + 1) * VSIZE])    # [node, length]
-                    j = link[0] if isinstance(link, list) and link else -1
-                    if 0 <= j < limit:
-                        pairs.add((min(i, j), max(i, j)))
-        return np.array(sorted(pairs), dtype=np.int32).reshape(-1, 2)
+
+def roads(wk, sn_o):
+    """The road network as an array of segments (x, z, x, z)."""
+    import numpy as np
+    pts = wk.packed(wk.var(sn_o, "_rg_pts"))
+    d, n = wk.array(sn_o, "_rg_adj")
+    if not pts or len(pts) % 8 or not d:
+        return np.zeros((0, 4), np.float32)
+    xz = np.frombuffer(pts, "<f4").reshape(-1, 2)
+    raw, pairs = wk.p.read(d, n * VSIZE), set()
+    for i in range(n if raw else 0):
+        t, ap = struct.unpack_from("<QQ", raw, i * VSIZE)
+        if t & 0xFFFFFFFF == 28:
+            data = wk.p.q(ap + 0x10)
+            m = wk.p.q(data - 0x10) if data and data > 0x10000 else 0
+            cells = wk.p.read(data, m * VSIZE) if m and m < 64 else None
+            for k in range(m if cells else 0):
+                link = wk.decode(cells[k * VSIZE:(k + 1) * VSIZE])    # [node, length]
+                j = link[0] if isinstance(link, list) and link else -1
+                if 0 <= j < len(xz):
+                    pairs.add((min(i, j), max(i, j)))
+    pairs = np.array(sorted(pairs), dtype=np.int32).reshape(-1, 2)
+    return np.hstack([xz[pairs[:, 0]], xz[pairs[:, 1]]]) if len(pairs) else np.zeros((0, 4), np.float32)
+
+
+def mine_grid(wk, tr):
+    """(where it starts, size of a cell) of the grid that mines lie on. Smaller maps start elsewhere."""
+    size = 2 * wk.get_num(tr, "half")[0] / (wk.get_num(tr, "gn")[0] - 0.5) if "gn" in tr.idx else 3.6
+    size = 3.6 if not 2 < size < 6 else round(size, 1)
+    origin = wk.get_num(tr, "origin")[0] or -727.2
+    return origin, size
 
 
 class Works:
@@ -749,9 +754,7 @@ class Works:
         if n and n * n == len(raw):
             grid = np.frombuffer(raw, np.uint8).reshape(n, n)
             self.trenches = grid != np.bincount(grid[0]).argmax()      # the map's edge is never dug
-        size = 2 * wk.get_num(tr, "half")[0] / (wk.get_num(tr, "gn")[0] - 0.5) if "gn" in tr.idx else 3.6
-        size = 3.6 if not 2 < size < 6 else round(size, 1)
-        origin = wk.get_num(tr, "origin")[0] or -727.2
+        origin, size = mine_grid(wk, tr)
         place = lambda c: (origin + (c[0] + 0.5) * size, origin + (c[1] + 0.5) * size)
         v = view(wk, tr)
         for cell, what in (v.any("mines", 2) or {}).items():

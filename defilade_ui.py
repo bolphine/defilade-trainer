@@ -358,6 +358,8 @@ class TrainerWindow:
             return
         self.root.focus_set()
         before, self.mode = self.mode, mode
+        if before == "command":
+            self.desk.disarm()               # nothing may stay armed out of sight
         {"full": self.view, "compact": self.mini, "command": self.desk}[before].pack_forget()
         if mode == "command":
             self._dock()

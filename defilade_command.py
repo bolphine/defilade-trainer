@@ -6,14 +6,16 @@ changed."""
 import csv
 import json
 import os
+import queue
 import sys
 import time
 import tkinter as tk
 from pathlib import Path
 
 import defilade_intel as intel
-from defilade_actions import BOTS, GRAPHICS, LANES, LAYOUTS, MAX_SPAWN, SPAWN_TABS
+from defilade_actions import BOTS, GRAPHICS, LANES, LAYOUTS, MAX_SPAWN, SPAWN_TABS, TEMPLATES
 from defilade_map import ALLY, INKS, LAYERS, MARKS, NEUTRAL, MapView, describe, side_colour, unit_colour
+from defilade_plans import SIZE
 from defilade_ui import (BACKGROUND, BOLD, DIM, EDGE, ERROR, FIELD, GREEN, HOVER, MONO, MUTED, ORANGE,
                          PANEL, TEXT, UI, Surface, Switch)
 
@@ -761,8 +763,54 @@ class SpawnCard(Card):
         n = len(self.core.waves)
         self.put(self.note, text=f"{n} repeating" if n else "")
         here = key_text(self.core.hotkeys.get("spawn_here"))
-        self.put(self.hint, text="Now click the map to place it." if armed and armed[1] == "spawn"
-                 else f"Pick, then click the map, or {here} at the camera.", fill=ORANGE if armed else MUTED)
+        placing = armed and armed[1] == "spawn" and armed[2][1] != "plan"
+        self.put(self.hint, text="Click in the game or on the map. Right click stops." if placing
+                 else f"Pick, then click in the game, or {here} at the camera.", fill=ORANGE if placing else MUTED)
+
+
+class TemplateCard(Card):
+    """Whole positions, laid out by one click."""
+    ICON, TITLE, HEIGHT = "shield", "Templates", 264
+    ABOUT = {"Fortress base": "A base with all its buildings behind walls, trenches, guns, wire and mines.",
+             "Defences around a base": "Rings of trenches, guns, wire and mines. Click a base you already have.",
+             "Bridge defence": "Trenches, bunkers and tanks covering a bridge. Click the bridge.",
+             "Flag strongpoint": "All-round defence of a flag, or of any open ground.",
+             "Defence line": "A trench line with guns, tanks, wire and mines. Drag it out.",
+             "Artillery park": "Howitzers, rockets and air defence behind blast walls."}
+
+    def build(self):
+        width = (self.width - 36 - 8) / 2
+        self.items = [self.chip(18 + i % 2 * (width + 8), 58 + i // 2 * 33, width, item[0],
+                                lambda it=item: self.desk.arm_spawn(it), height=29) for i, item in enumerate(TEMPLATES)]
+        self.label(18, 178, "FOR", 11, DIM, BOLD)
+        self.sides = [self.chip(48 + i * 66, 164, 62, "", lambda i=i: self.side(i), height=28) for i in range(MOST_SIDES)]
+        self.troops = self.chip(264, 164, 90, "Garrison", self.man, height=28)
+        self.hint = self.label(18, 204, "", 13, MUTED, anchor="nw", width=336)
+
+    def side(self, i):
+        shown = self.desk.shown(self.desk.spawn_side)
+        self.desk.spawn_side = shown[i] if i < len(shown) else 0
+        self.refresh(None)
+
+    def man(self):
+        self.core.plan_troops = not self.core.plan_troops
+        self.refresh(None)
+
+    def refresh(self, snap):
+        armed, sides = self.desk.armed, self.core.sides
+        shown = self.desk.shown(self.desk.spawn_side if self.desk.spawn_side < len(sides) else 0)
+        for i, c in enumerate(self.sides):
+            c.show(i < len(shown))
+            if i < len(shown):
+                c.set(shown[i] == self.desk.spawn_side, "You" if shown[i] == 0 else intel.side_name(sides[shown[i]], sides))
+        self.troops.set(self.core.plan_troops)
+        mine = armed[2] if armed and armed[1] == "spawn" and armed[2][1] == "plan" else None
+        for c, item in zip(self.items, TEMPLATES):
+            c.set(item is mine)
+        self.put(self.note, text=f"building {self.core.plans[0].name.lower()}" if self.core.plans else "")
+        self.put(self.hint, text=self.ABOUT[mine[0]] + " Drag to choose which way it faces." * (mine[0] != "Defence line") if mine
+                 else "Pick one, then click in the game or on the map. It faces the enemy unless you drag.",
+                 fill=ORANGE if mine else MUTED)
 
 
 class SelectionCard(Card):
@@ -1665,7 +1713,7 @@ class ReportCard(Card):
         self.put(self.text[1], text="Saved as tables: events, trends and the roster")
 
 
-CARDS = (MapCard, BattleCard, SpawnCard, TroopSwitches, SelectionCard, HullSwitches, WarSwitches, OrdersCard,
+CARDS = (MapCard, BattleCard, SpawnCard, TemplateCard, TroopSwitches, SelectionCard, HullSwitches, WarSwitches, OrdersCard,
          ForcesCard, PlayersCard, EconomyCard, FoeSwitches, TuningCard, OutlookCard, FeedCard, AreaCard, RosterCard, SitesCard,
          ChartCard, SquadCard, ArmyCard, GeneralCard, LaunchCard, LinkCard, GameCard, HotkeyCard, PresetCard,
          AlertCard, ReportCard)
@@ -1680,6 +1728,8 @@ class CommandCenter(tk.Frame):
         self.icons, self.frames = window.icons, window.frames
         self.selected, self.site = set(), None
         self.armed = None                        # (title, command, spawn item or None, hint)
+        self.aimed = None                        # what the game window is waiting for a click for
+        self.clicks = queue.SimpleQueue()        # (start, end) of clicks in the game window
         self.spawn_side, self.spawn_n, self.spawn_every = 0, 1, 0
         self.area_r, self.area_whose = 50, "foe"
         self.groups = [set() for _ in range(5)]
@@ -1850,10 +1900,24 @@ class CommandCenter(tk.Frame):
         self.armed = (title, command, item, hint)
         self.refresh()
 
+    def aim(self):
+        """Whatever waits for a click on the map takes one in the game window as well."""
+        aim, key = self.core.aim, self.armed and (*self.armed[:3], self.area_r)
+        if key == self.aimed:
+            if key and not aim.armed and not aim.failed:      # right click in the game
+                self.disarm()
+            return
+        self.aimed = key
+        if not key:
+            return aim.disarm()
+        _, command, item, _ = self.armed
+        aim.arm(lambda start, end: self.clicks.put((start, end)),
+                self.area_r if command == "area" else SIZE.get(item[0]) or max(2.0, item[3] / 2) if command == "spawn" else 4.0)
+
     def arm_spawn(self, item):
         if self.armed and self.armed[2] is item:
             return self.disarm()
-        self.core.last_spawn = {"item": item, "count": self.spawn_n,
+        self.core.last_spawn = {"item": item, "count": 1 if item[1] == "plan" else self.spawn_n,
                                 "team": self.core.sides[min(self.spawn_side, len(self.core.sides) - 1)]}
         self.arm(item[0], "spawn", item, ", or drag to give it a direction" if item[1] in LANES else "")
 
@@ -1868,8 +1932,12 @@ class CommandCenter(tk.Frame):
             return self.core.do("area", tool=item, at=end, radius=self.area_r, whose=self.area_whose)
         if command == "spawn":
             team = self.core.sides[min(self.spawn_side, len(self.core.sides) - 1)]
-            self.core.last_spawn = {"item": item, "team": team, "count": self.spawn_n}
-            if self.spawn_every:
+            plan = item[1] == "plan"             # a whole position: once, and one click only
+            self.core.last_spawn = {"item": item, "team": team, "count": 1 if plan else self.spawn_n}
+            if plan:
+                self.core.do("spawn", item=item, at=start, to=end, team=team)
+                self.disarm()
+            elif self.spawn_every:
                 self.core.do("wave", item=item, at=start, team=team, count=self.spawn_n, every=self.spawn_every)
             else:
                 self.core.do("spawn", item=item, at=start, to=end, team=team, count=self.spawn_n)
@@ -1915,6 +1983,11 @@ class CommandCenter(tk.Frame):
         else:
             self.selected.clear()
             self.site = self.armed = None
+        self.aim()
+        while not self.clicks.empty():
+            click = self.clicks.get()
+            if self.armed:
+                self.fire(*click)
         for card in self.cards:
             card.refresh(snap)
         on = sum(self.core.flags.values())

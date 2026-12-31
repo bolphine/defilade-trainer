@@ -36,7 +36,11 @@ STRIKES = (("Explosion", "blast", "small", 10.0), ("Heavy shell", "blast", "larg
            ("Mine drop", "mines", None, 40.0), ("Tactical nuke", "nuke", None, 120.0))
 DROPS = (("Paratroopers", "para", None, 30.0), ("Supply crate 500", "parcel", 500, 18.0),
          ("Supply crate 2000", "parcel", 2000, 18.0))
-LANES = ("bombs", "napalm", "mines")           # dragged out on the map
+# Whole positions, see defilade_plans. Dragging sets which way they face, or the line itself.
+TEMPLATES = tuple((name, "plan", name, 150.0) for name in
+                  ("Fortress base", "Defences around a base", "Bridge defence", "Flag strongpoint", "Defence line",
+                   "Artillery park"))
+LANES = ("bombs", "napalm", "mines", "plan")   # dragged out on the map
 SPAWN_TABS = (("Infantry", INFANTRY), ("Squads", SQUADS), ("Armour", ARMOUR), ("Guns & support", HEAVY),
               ("Aircraft", AIR), ("Buildings", BUILDINGS), ("Defences", DEFENCES + DROPS), ("Strikes", STRIKES))
 BLASTS = {"small": (4.0, 10.0, 260.0, 120.0, 1.0), "large": (9.0, 24.0, 900.0, 700.0, 2.2)}
@@ -192,7 +196,7 @@ class Actions:
             why = self.call(sn, "placement_error", self.at(x, z), team, False, True)
             if why:
                 raise Refused(f"Can't build there: {why.lower()}.")
-            done += self._raise(self.call(sn, "build_fob", self.at(x, z), team))
+            done += self._raise(self.free(team, "build_fob", self.at(x, z), team))
         return done
 
     def _put_shed(self, kind, spots, team, to):
@@ -204,8 +208,22 @@ class Actions:
                 why = self.call(helper, "placement_error", self.ref(self.game), at, team, kind)
                 if why:
                     raise Refused(f"Can't build there: {why.lower()}.")
-            done += self._raise(self.call(sn, "build_facility", at, team, kind))
+            done += self._raise(self.free(team, "build_facility", at, team, kind))
         return done
+
+    def free(self, team, method, *args):
+        """Bases and sheds are the only things here that the game charges for, and it builds nothing for
+        a side that can't pay. The side has plenty for the few milliseconds the call takes."""
+        wk, sn = self.wk, self.supply()
+        slots = {*wk.purse_slots(sn, "supply", team), wk.team_slot(sn, "supply", team)} - {None}
+        had = [(a, wk.p.read(a, 8)) for a in slots]
+        try:
+            for a, _ in had:
+                wk.p.write(a, struct.pack("<d", 99999.0))
+            return self.call(sn, method, *args)
+        finally:
+            for a, raw in had:
+                wk.p.write(a, raw)
 
     def _any_shed(self, sn):
         d, n = self.wk.array(sn, "facilities")
@@ -338,6 +356,12 @@ class Actions:
             self._set(drops, "_serial", serial)
             n += self._count(self.batch([(drops, "start", serial, self.at(x, z), value, 1.0, 0.0)]))
         return n
+
+    def _put_plan(self, name, spots, team, to):
+        from defilade_plans import Site
+        for spot in spots:
+            self.core.plans.append(Site(self, name, spot, to if len(spots) == 1 else None, team, self.core.plan_troops))
+        return len(spots)
 
     def _put_nuke(self, _, spots, team, to):
         x, z = spots[0]
